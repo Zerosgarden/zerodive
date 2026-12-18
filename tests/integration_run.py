@@ -86,6 +86,13 @@ with sync_playwright() as p:
         subprocess.run(["osascript", "-e", 'tell application "System Events" to set frontmost of (first process whose '
                         'name contains "Chrome for Testing") to true'], capture_output=True)
         time.sleep(0.6)
+        # "scroll down" without coordinates scrolls where the mouse is: put the mouse over the test page
+        try:
+            import Quartz
+            cx, cy = page.evaluate("[window.screenX + window.outerWidth/2, window.screenY + window.outerHeight/2]")
+            Quartz.CGWarpMouseCursorPosition((cx, cy))
+        except Exception as e:
+            print(f"(could not move the mouse: {e})")
         get(port, token, "/toggle")               # wake: the ear starts reading the WAV as microphone
         answered = scrolled = False
         hub = {}

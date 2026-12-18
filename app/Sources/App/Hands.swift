@@ -2,8 +2,11 @@
 //
 // Coordinates are pixels in the last screenshot (w × h). Clicks are real mouse clicks (they set keyboard focus
 // like a user would), the mouse jumps back afterwards. Safety: the brain sends word lists (rules.never = never click,
-// rules.needs_consent = only if the user said so in their own sentence, rules.blocked = blocked sites); the app reads
-// via Accessibility what is under the click point and refuses BEFORE clicking.
+// rules.needs_consent = only if the user said so in their own sentence, rules.consented = what the user allowed,
+// rules.blocked = blocked sites); the app reads via Accessibility what is under the click point (and under the drop
+// point of a drag) and refuses BEFORE clicking, re-checks right before the click, never acts on payment/checkout
+// pages, and marks a result " [consent:<group>]" when an action needed the user's consent (the brain then treats
+// that consent as used up). Without the Accessibility permission nothing is clicked (nothing could be checked).
 
 import AppKit
 import Carbon.HIToolbox
@@ -66,7 +69,20 @@ actor Camera {
         let f = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(Product.name, isDirectory: true).appendingPathComponent("screenshots", isDirectory: true)
         try? FileManager.default.createDirectory(at: f, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        chmod(f.path, 0o700)
         return f
+    }
+
+    /// Unique per launch: a random number prefix + the request id (screen-<digits>.jpg – the only names the brain accepts).
+    static let launchPrefix = UInt32.random(in: 100_000...999_999)
+    static func fileName(id: Int) -> String { "screen-\(launchPrefix)\(String(format: "%06d", id % 1_000_000)).jpg" }
+
+    /// At start: remove screenshots a previous run left behind.
+    static func sweep() {
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix("screen-") && name.hasSuffix(".jpg") {
+            try? fm.removeItem(at: folder.appendingPathComponent(name))
+        }
     }
 
     /// Screenshot of the display under the mouse (longest edge at most `maxEdge` pixels, never upscaled).
@@ -100,7 +116,7 @@ actor Camera {
                 config.height = h
                 config.showsCursor = false
                 let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-                let file = Camera.folder.appendingPathComponent("screen-\(id).jpg")
+                let file = Camera.folder.appendingPathComponent(Camera.fileName(id: id))
                 guard let dest = CGImageDestinationCreateWithURL(file as CFURL, "public.jpeg" as CFString, 1, nil) else {
                     return (false, tr("The screenshot could not be saved.", "Das Bildschirmfoto ließ sich nicht speichern."))
                 }
@@ -109,6 +125,8 @@ actor Camera {
                     return (false, tr("The screenshot could not be saved.", "Das Bildschirmfoto ließ sich nicht speichern."))
                 }
                 chmod(file.path, 0o600)
+                // nobody picked it up (the request timed out)? -> gone after 30 s
+                DispatchQueue.global().asyncAfter(deadline: .now() + 30) { try? FileManager.default.removeItem(at: file) }
                 captures.remember(area, Double(image.width), Double(image.height))
                 var info: [String: Any] = ["path": file.path, "w": image.width, "h": image.height,
                                            "ms": Int(Date().timeIntervalSince(t0) * 1000)]
@@ -221,6 +239,7 @@ final class Hands {
         var app = "", role = "", name = "", address = "", window = ""
         var words = ""            // all names, for the word check
         var isField = false
+        var resolved = false      // Accessibility told us what is there
         var short: String {
             let shown = name.count > 50 ? String(name.prefix(50)) + "…" : name
             let n = name.isEmpty ? role : role + tr(" “\(shown)”", " „\(shown)“")
@@ -254,6 +273,7 @@ final class Hands {
             }
         }
         guard hit, let start = raw else { return t }
+        t.resolved = !(textInput.attr(start, kAXRoleAttribute) as? String ?? "").isEmpty
         t.address = textInput.webAddress(start)
         t.isField = textInput.textField(from: start) != nil
         var names: [String] = []
@@ -275,29 +295,40 @@ final class Hands {
         return t
     }
 
-    /// "Buy now!" -> " buy now " (word-boundary comparison, also for phrases)
-    static func words(_ s: String) -> String {
-        let parts = s.lowercased().split(whereSeparator: { !($0.isLetter || $0.isNumber) })
-        return " " + parts.joined(separator: " ") + " "
-    }
-
     static func list(_ rules: [String: Any], _ name: String) -> [String] { (rules[name] as? [String]) ?? [] }
 
-    /// Reason why this target is off limits – or nil.
-    func refusal(_ t: Target, _ rules: [String: Any]) -> String? {
-        if blocklist.matches(t.address + " " + t.window + " " + t.app, extra: Hands.list(rules, "blocked")) {
-            return tr("This site is blocked for me.", "Diese Seite ist für mich gesperrt.")
+    /// Why this target is off limits (refusal) – or which consent group it needs that the user gave (consent).
+    func check(_ t: Target, _ rules: [String: Any]) -> (refusal: String?, consent: String?) {
+        if blocklist.matches(url: t.address, title: t.window, app: t.app, extra: Hands.list(rules, "blocked")) {
+            return (tr("This site is blocked for me.", "Diese Seite ist für mich gesperrt."), nil)
         }
-        let w = Hands.words(t.words)
-        for word in Hands.list(rules, "never") where w.contains(Hands.words(word)) {
-            return tr("That is a buy/pay button (“\(word)”). I never press those.",
-                      "Das ist ein Kaufen-/Bezahlen-Knopf („\(word)“). Den drücke ich nie.")
+        if PaymentPages.matches(t.address) { return (PaymentPages.refusal, nil) }
+        for word in Hands.list(rules, "never") where Words.contains(t.words, word) {
+            return (tr("That is a buy/pay button (“\(word)”). I never press those.",
+                       "Das ist ein Kaufen-/Bezahlen-Knopf („\(word)“). Den drücke ich nie."), nil)
         }
-        for word in Hands.list(rules, "needs_consent") where w.contains(Hands.words(word)) {
-            return tr("That would be “\(word)”. I only do that when the user explicitly says so in their own sentence.",
-                      "Das wäre „\(word)“. Das mache ich nur, wenn du es ausdrücklich in deinem Satz sagst.")
+        for word in Hands.list(rules, "needs_consent") where Words.contains(t.words, word) {
+            return (tr("That would be “\(word)”. I only do that when the user explicitly says so in their own sentence.",
+                       "Das wäre „\(word)“. Das mache ich nur, wenn du es ausdrücklich in deinem Satz sagst."), nil)
         }
-        return nil
+        let consented = rules["consented"] as? [String: [String]] ?? [:]
+        for group in consented.keys.sorted() {
+            if consented[group, default: []].contains(where: { Words.contains(t.words, $0) }) { return (nil, group) }
+        }
+        return (nil, nil)
+    }
+
+    /// Target built from an element (focused button, a dialog's default button) – for the Return/Space checks.
+    func target(of element: AXUIElement, focus f: TextInput.Focus) -> Target {
+        var t = Target()
+        t.app = f.app; t.window = f.title; t.address = f.address
+        t.role = textInput.attr(element, kAXRoleDescriptionAttribute) as? String ?? ""
+        t.resolved = true
+        var names = [textInput.names(of: element)]
+        if let v = textInput.attr(element, kAXValueAttribute) as? String, v.count < 200 { names.append(v) }
+        t.words = names.joined(separator: " ")
+        t.name = t.words
+        return t
     }
 
     // --- Mouse ---
@@ -349,10 +380,18 @@ final class Hands {
         switch op {
         case "click", "drag":
             guard let p = spot() else { return (false, "\(line): \(notInPicture)") }
+            guard AXIsProcessTrusted() else { return (false, "\(line): " + TextInput.noAccessibility()) }
             let t = target(at: p)
-            if let reason = refusal(t, rules) { return (false, "\(line): " + tr("NOT done. ", "NICHT ausgeführt. ") + reason) }
+            let first = check(t, rules)
+            if let reason = first.refusal { return (false, "\(line): " + tr("NOT done. ", "NICHT ausgeführt. ") + reason) }
+            var consent = first.consent
+            if !t.resolved { Log.info("\(op) at \(Int(p.x)),\(Int(p.y)): element unresolved (canvas/game?) – allowed") }
             if op == "drag" {
                 guard let p2 = spot("x2", "y2") else { return (false, "\(line): " + tr("The end point is not in the picture.", "Das Ziel liegt nicht im Bild.")) }
+                // the drop target counts too (dragging onto “Trash”, “Delete”, a pay button …)
+                let drop = check(target(at: p2), rules)
+                if let reason = drop.refusal { return (false, "\(line): " + tr("NOT done (drop target). ", "NICHT ausgeführt (Ziel). ") + reason) }
+                consent = consent ?? drop.consent
                 post(.mouseMoved, p); usleep(20_000)
                 post(.leftMouseDown, p); usleep(60_000)
                 for i in 1...8 {
@@ -360,12 +399,19 @@ final class Hands {
                     post(.leftMouseDragged, CGPoint(x: p.x + (p2.x - p.x) * k, y: p.y + (p2.y - p.y) * k)); usleep(14_000)
                 }
                 post(.leftMouseUp, p2); usleep(80_000)
-                return (true, "\(line): ok, " + tr("dragged from ", "gezogen von ") + t.short)
+                return (true, "\(line): ok, " + tr("dragged from ", "gezogen von ") + t.short + (consent.map(consentMark) ?? ""))
+            }
+            // re-check right before the click: the page may have changed since the look-up
+            post(.mouseMoved, p); usleep(20_000)
+            if t.resolved {
+                let again = check(target(at: p), rules)
+                if let reason = again.refusal { return (false, "\(line): " + tr("NOT done. ", "NICHT ausgeführt. ") + reason) }
+                consent = consent ?? again.consent
             }
             let count = Int(Hands.number(s["count"]) ?? 1)
             click(p, button: s["button"] as? String ?? "left", count: count)
             usleep(120_000)
-            return (true, "\(line): ok, \(t.short)")
+            return (true, "\(line): ok, \(t.short)" + (consent.map(consentMark) ?? ""))
         case "move":
             guard let p = spot() else { return (false, "\(line): \(notInPicture)") }
             post(.mouseMoved, p); usleep(150_000)
@@ -388,7 +434,7 @@ final class Hands {
         case "key":
             return key(s["keys"] as? String ?? "", line: line, rules: rules, gen: gen)
         case "type":
-            if let f = textInput.focus(), blocklist.matches(f.siteText, extra: Hands.list(rules, "blocked")) {
+            if let f = textInput.focus(), blocklist.matches(url: f.address, title: f.title, app: f.app, extra: Hands.list(rules, "blocked")) {
                 return (false, "\(line): " + tr("NOT typed. This site is blocked for me.", "NICHT getippt. Diese Seite ist für mich gesperrt."))
             }
             let (ok, info) = textInput.typeNow(text: s["text"] as? String ?? "", enter: false, gen: gen)
@@ -413,22 +459,37 @@ final class Hands {
         if IsSecureEventInputEnabled() {
             return (false, "\(line): " + tr("A password field is active. I don't press anything.", "Gerade ist ein Passwortfeld aktiv. Da drücke ich nichts."))
         }
-        let f = textInput.focus()
-        if let f = f {
-            if f.secure { return (false, "\(line): " + tr("That is a password field. I don't press anything there.", "Das ist ein Passwortfeld. Da drücke ich nichts.")) }
-            if blocklist.matches(f.siteText, extra: Hands.list(rules, "blocked")) {
-                return (false, "\(line): " + tr("NOT pressed. This site is blocked for me.", "NICHT gedrückt. Diese Seite ist für mich gesperrt."))
-            }
-            let returnKey = steps.contains { Int($0.0) == kVK_Return && $0.1.subtracting(.maskSecondaryFn).isEmpty }
-            if returnKey && TextInput.terminals.contains(f.bundle) {
-                return (false, "\(line): " + tr("I don't press Return in a terminal – that would run a command.",
-                                                "Im Terminal drücke ich keine Eingabetaste – das würde einen Befehl ausführen."))
-            }
-            // Return in a multi-line field (chat, mail, comment) = submit -> only with consent
-            if returnKey, (rules["allow_submit"] as? Bool) != true, f.field.role == "AXTextArea" {
-                return (false, "\(line): " + tr("NOT pressed. Return would submit something here – I only do that when the user says submit/send.",
-                                                "NICHT gedrückt. Die Eingabetaste würde hier etwas abschicken – das mache ich nur, wenn du abschicken/senden sagst."))
-            }
+        guard AXIsProcessTrusted(), let f = textInput.focus() else { return (false, "\(line): " + TextInput.noAccessibility()) }
+        var consent: String? = nil
+        if f.secure { return (false, "\(line): " + tr("That is a password field. I don't press anything there.", "Das ist ein Passwortfeld. Da drücke ich nichts.")) }
+        if blocklist.matches(url: f.address, title: f.title, app: f.app, extra: Hands.list(rules, "blocked")) {
+            return (false, "\(line): " + tr("NOT pressed. This site is blocked for me.", "NICHT gedrückt. Diese Seite ist für mich gesperrt."))
+        }
+        if f.payment { return (false, "\(line): " + PaymentPages.refusal) }
+        let returnKey = steps.contains { TextInput.isReturn($0.0, $0.1, terminal: f.terminal) }
+        if f.terminal && (returnKey || steps.contains { Terminals.runChords.contains($0.3) }) {
+            return (false, "\(line): " + ReturnPolicy.terminalRefusal)
+        }
+        if returnKey {
+            let rule = ReturnPolicy.allowed(role: f.field.role, inDialog: f.inDialog, terminal: f.terminal,
+                                            allowSubmit: (rules["allow_submit"] as? Bool) == true)
+            if !rule.ok { return (false, "\(line): " + ReturnPolicy.refusal) }
+            if rule.usedConsent { consent = "submit" }
+        }
+        // Return/Space on a focused button presses it; Return in a window presses its default button -> same word
+        // checks as a click (never buy/pay, send/delete only with consent)
+        let pressesButton = steps.contains { Int($0.0) == kVK_Return || Int($0.0) == kVK_ANSI_KeypadEnter || Int($0.0) == kVK_Space }
+        let buttonRoles: Set<String> = ["AXButton", "AXLink", "AXMenuItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
+                                        "AXMenuButton", "AXDisclosureTriangle"]
+        if pressesButton, let e = f.field.element, buttonRoles.contains(f.field.role) {
+            let c = check(target(of: e, focus: f), rules)
+            if let reason = c.refusal { return (false, "\(line): " + tr("NOT pressed. ", "NICHT gedrückt. ") + reason) }
+            consent = consent ?? c.consent
+        }
+        if returnKey, let def = textInput.defaultButton() {
+            let c = check(target(of: def, focus: f), rules)
+            if let reason = c.refusal { return (false, "\(line): " + tr("NOT pressed (default button). ", "NICHT gedrückt (Standardknopf). ") + reason) }
+            consent = consent ?? c.consent
         }
         for (code, flags, times, _) in steps {
             for _ in 0..<times {
@@ -444,7 +505,7 @@ final class Hands {
             usleep(30_000)
         }
         usleep(120_000)
-        return (true, "\(line): ok" + (f.map { tr(" (in “\($0.app)”)", " (in „\($0.app)“)") } ?? ""))
+        return (true, "\(line): ok" + tr(" (in “\(f.app)”)", " (in „\(f.app)“)") + (consent.map(consentMark) ?? ""))
     }
 }
 

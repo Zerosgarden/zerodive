@@ -71,9 +71,10 @@ final class Controller: NSObject {
                   assistant: m["assistant"] as? String ?? "", newSeq: newSeq)
         case "type_text":
             textInput.type(id: id, text: m["text"] as? String ?? "", enter: m["enter"] as? Bool ?? false,
-                           click: TextInput.spot(m["click"]))
+                           click: TextInput.spot(m["click"]), allowSubmit: m["allow_submit"] as? Bool ?? false)
         case "keys":
-            textInput.keys(id: id, sequence: m["sequence"] as? String ?? "", click: TextInput.spot(m["click"]))
+            textInput.keys(id: id, sequence: m["sequence"] as? String ?? "", click: TextInput.spot(m["click"]),
+                           allowSubmit: m["allow_submit"] as? Bool ?? false)
         case "screenshot":
             let edge = Int(Hands.number(m["max_edge"]) ?? 1280)
             let quality = Hands.number(m["quality"]) ?? 0.7

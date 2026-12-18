@@ -2,33 +2,12 @@
 //
 // Text is sent as keyboard events into the field that has the cursor (works in Chromium/Electron too).
 // Safety: never while Secure Input is on (macOS sets it in EVERY password field, also in browsers), never into a
-// field with the secure-text subrole, never on a blocked site, never Return in a terminal. Needs Accessibility.
+// field with the secure-text subrole, never on a blocked site or a payment page, control characters are stripped,
+// Return only where it cannot send/confirm (or with the user's consent), never Return – in any form – or line breaks
+// in a terminal. Needs Accessibility.
 
 import AppKit
 import Carbon.HIToolbox
-
-// MARK: - Blocked sites (settings + `blocklist` message from the brain)
-
-final class Blocklist {
-    private let lock = NSLock()
-    private var fromSettings: [String] = []
-    private var fromBrain: [String] = []
-
-    static func flat(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
-    private static func clean(_ list: [String]) -> [String] { list.map(flat).filter { $0.count >= 4 } }
-
-    func setFromSettings(_ list: [String]) { lock.lock(); fromSettings = Blocklist.clean(list); lock.unlock() }
-    func setFromBrain(_ list: [String]) { lock.lock(); fromBrain = Blocklist.clean(list); lock.unlock() }
-
-    /// Is a blocked site in this text (address, window title, app name)? `extra` = per-request list.
-    func matches(_ text: String, extra: [String] = []) -> Bool {
-        let f = Blocklist.flat(text)
-        lock.lock(); let all = fromSettings + fromBrain; lock.unlock()
-        return (all + Blocklist.clean(extra)).contains { f.contains($0) }
-    }
-}
-
-let blocklist = Blocklist()
 
 // MARK: - Text input
 
@@ -50,14 +29,14 @@ final class TextInput {
         return n.count == 4 ? Spot(x: n[0], y: n[1], w: n[2], h: n[3]) : nil
     }
 
-    func type(id: Int, text: String, enter: Bool, click: Spot?) {
+    func type(id: Int, text: String, enter: Bool, click: Spot?, allowSubmit: Bool = false) {
         let gen = currentGeneration
         let go = {
             self.queue.async {
                 var (ok, info) = (true, "")
                 if gen != self.currentGeneration { (ok, info) = (false, tr("Cancelled.", "Abgebrochen.")) }
                 if ok, let k = click { (ok, info) = self.clickIntoField(k) }
-                if ok { (ok, info) = self.typeNow(text: text, enter: enter, gen: gen) }
+                if ok { (ok, info) = self.typeNow(text: text, enter: enter, gen: gen, allowSubmit: allowSubmit) }
                 Log.info("type_text \(text.count) chars -> \(ok ? "ok" : "NO") · \(info)")
                 brain.result(id, ok, info)
             }
@@ -65,14 +44,14 @@ final class TextInput {
         hub.closeThen(go)   // the hub would otherwise keep the keyboard focus
     }
 
-    func keys(id: Int, sequence: String, click: Spot?) {
+    func keys(id: Int, sequence: String, click: Spot?, allowSubmit: Bool = false) {
         let gen = currentGeneration
         let go = {
             self.queue.async {
                 var (ok, info) = (true, "")
                 if gen != self.currentGeneration { (ok, info) = (false, tr("Cancelled.", "Abgebrochen.")) }
                 if ok, let k = click { (ok, info) = self.clickIntoField(k) }
-                if ok { (ok, info) = self.pressInField(sequence: sequence, gen: gen) }
+                if ok { (ok, info) = self.pressInField(sequence: sequence, gen: gen, allowSubmit: allowSubmit) }
                 Log.info("keys \(sequence.prefix(40)) -> \(ok ? "ok" : "NO") · \(info)")
                 brain.result(id, ok, info)
             }
@@ -185,7 +164,53 @@ final class TextInput {
         let bundle: String
         let address: String
         let field: Field
+        /// description/title/help of the focused element (VS Code's terminal says "Terminal 1, zsh" here)
+        let label: String
+        /// the focused element sits in a sheet or dialog (Return would press its default button)
+        let inDialog: Bool
         var siteText: String { title + " " + app + " " + address }
+        var terminal: Bool { Terminals.isTerminal(bundle: bundle, fieldLabel: label) }
+        var blocked: Bool { blocklist.matches(url: address, title: title, app: app) }
+        var payment: Bool { PaymentPages.matches(address) }
+    }
+
+    /// Is the element inside a sheet or a dialog window?
+    func inDialog(_ element: AXUIElement) -> Bool {
+        var e: AXUIElement? = element
+        for _ in 0..<40 {
+            guard let x = e else { return false }
+            let role = attr(x, kAXRoleAttribute) as? String ?? ""
+            if role == "AXSheet" { return true }
+            if role == "AXWindow" {
+                let sub = attr(x, kAXSubroleAttribute) as? String ?? ""
+                return sub == "AXDialog" || sub == "AXSystemDialog"
+            }
+            e = parent(x)
+        }
+        return false
+    }
+
+    /// The default button of the front window or of a sheet on it (Return presses it) – nil if there is none.
+    func defaultButton() -> AXUIElement? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let w = attr(app, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() else { return nil }
+        let window = w as! AXUIElement
+        var candidates = [window]
+        if let kids = attr(window, kAXChildrenAttribute) as? [AXUIElement] {
+            candidates += kids.filter { (attr($0, kAXRoleAttribute) as? String) == "AXSheet" }
+        }
+        for x in candidates.reversed() {
+            if let b = attr(x, kAXDefaultButtonAttribute), CFGetTypeID(b) == AXUIElementGetTypeID() { return (b as! AXUIElement) }
+        }
+        return nil
+    }
+
+    /// Text that names an element (for word checks and terminal detection).
+    func names(of e: AXUIElement) -> String {
+        [kAXDescriptionAttribute, kAXTitleAttribute, kAXHelpAttribute, kAXRoleDescriptionAttribute, "AXPlaceholderValue"]
+            .compactMap { attr(e, $0) as? String }.filter { !$0.isEmpty && $0.count < 200 }.joined(separator: " ")
     }
 
     /// Focused app/window/field — nil without Accessibility permission.
@@ -202,7 +227,7 @@ final class TextInput {
         guard pid > 0 else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.5)
-        var title = "", address = "", secure = false
+        var title = "", address = "", secure = false, label = "", dialog = false
         let running = NSRunningApplication(processIdentifier: pid)
         let name = running?.localizedName ?? "", bundle = running?.bundleIdentifier ?? ""
         if let w = attr(app, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() {
@@ -212,8 +237,11 @@ final class TextInput {
         if let e = field.element {
             secure = (attr(e, kAXSubroleAttribute) as? String) == (kAXSecureTextFieldSubrole as String)
             address = webAddress(e)
+            label = names(of: e)
+            dialog = inDialog(e)
         }
-        return Focus(secure: secure, title: title, app: name, bundle: bundle, address: address, field: field)
+        return Focus(secure: secure, title: title, app: name, bundle: bundle, address: address, field: field,
+                     label: label, inDialog: dialog)
     }
 
     static func flat(_ s: String) -> String { String(s.lowercased().filter { $0.isLetter || $0.isNumber }) }
@@ -309,9 +337,11 @@ final class TextInput {
         if (attr(target, kAXSubroleAttribute) as? String) == (kAXSecureTextFieldSubrole as String) {
             return (false, tr("That is a password field. I don't type there.", "Das ist ein Passwortfeld. Da tippe ich nichts."))
         }
-        if blocklist.matches(webAddress(target)) {
+        let address = webAddress(target)
+        if blocklist.matches(url: address, title: "", app: name) {
             return (false, tr("This site is blocked for me.", "Diese Seite ist für mich gesperrt."))
         }
+        if PaymentPages.matches(address) { return (false, PaymentPages.refusal) }
         // The cursor is already in exactly this field (window in front): do not click again (the cursor would
         // otherwise land in the middle of existing text)
         if let f = focus(), let e = f.field.element, CFEqual(e, target),
@@ -340,17 +370,13 @@ final class TextInput {
         return (true, "")
     }
 
-    /// Terminals: text + Return would run a command -> never submit there (protects against text that is
-    /// "slipped in" through the screen).
-    static let terminals: Set<String> = ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable",
-                                         "net.kovidgoyal.kitty", "io.alacritty", "com.mitchellh.ghostty"]
-
     static let noAccessibility = { tr("I am missing the macOS permission “Accessibility” to type. System Settings → Privacy "
                                       + "& Security → Accessibility: switch on \(Product.name).",
                                       "Mir fehlt die Mac-Erlaubnis „Bedienungshilfen“ zum Tippen. Systemeinstellungen → "
                                       + "Datenschutz & Sicherheit → Bedienungshilfen: \(Product.name) einschalten.") }
 
-    func typeNow(text: String, enter: Bool, gen: Int) -> (Bool, String) {
+    func typeNow(text rawText: String, enter: Bool, gen: Int, allowSubmit: Bool = false) -> (Bool, String) {
+        let text = TypedText.clean(rawText)
         if text.isEmpty && !enter { return (false, tr("There was no text to type.", "Es gab keinen Text zum Tippen.")) }
         if IsSecureEventInputEnabled() {
             return (false, tr("A password field is active right now. For safety I don't type.",
@@ -362,10 +388,20 @@ final class TextInput {
             return (false, TextInput.noAccessibility())
         }
         if f.secure { return (false, tr("That is a password field. I don't type there.", "Das ist ein Passwortfeld. Da tippe ich nichts.")) }
-        if blocklist.matches(f.siteText) { return (false, tr("This site is blocked for me.", "Diese Seite ist für mich gesperrt.")) }
-        if enter && TextInput.terminals.contains(f.bundle) {
-            return (false, tr("I never submit in a terminal myself. I can type the text, you press Return.",
-                              "Im Terminal schicke ich nichts selbst ab. Ich kann den Text tippen, Enter drückst du."))
+        if f.blocked { return (false, tr("This site is blocked for me.", "Diese Seite ist für mich gesperrt.")) }
+        if f.payment { return (false, PaymentPages.refusal) }
+        if f.terminal && (enter || text.contains("\n")) {
+            return (false, tr("In a terminal I never submit and never type line breaks (that would run commands). I can "
+                              + "type one line, you press Return.",
+                              "Im Terminal schicke ich nichts ab und tippe keine Zeilenumbrüche (das würde Befehle ausführen). "
+                              + "Ich kann eine Zeile tippen, Enter drückst du."))
+        }
+        // Return after the text: only where it cannot send/confirm, or with the user's consent (checked BEFORE typing)
+        var usedConsent = false
+        if enter {
+            let rule = ReturnPolicy.allowed(role: f.field.role, inDialog: f.inDialog, terminal: f.terminal, allowSubmit: allowSubmit)
+            if !rule.ok { return (false, ReturnPolicy.refusal) }
+            usedConsent = rule.usedConsent
         }
         let where_ = tr("“\(f.app)”", "„\(f.app)“") + (f.field.description.isEmpty ? "" : " (\(f.field.description))")
         // cursor is certainly not in a text field -> type nothing (letters would be shortcuts there)
@@ -377,7 +413,7 @@ final class TextInput {
         }
         // remember the value to check afterwards whether the text arrived (terminals: huge history -> no)
         var before: String? = nil
-        if f.field.isText == true, !TextInput.terminals.contains(f.bundle), let e = f.field.element,
+        if f.field.isText == true, !f.terminal, let e = f.field.element,
            let v = attr(e, kAXValueAttribute) as? String, v.utf16.count < 300_000 {
             before = v
         }
@@ -421,14 +457,15 @@ final class TextInput {
         }
         if gen != currentGeneration { return (false, hands.cancelReason) }
         if enter { usleep(30000); key(CGKeyCode(kVK_Return)) }
+        let mark = usedConsent ? consentMark("submit") : ""
         if check == true {
             return (true, tr("Typed into \(where_) – now in the field." + (enter ? " Submitted." : ""),
-                             "Getippt in \(where_) – steht jetzt im Feld." + (enter ? " Abgeschickt." : "")))
+                             "Getippt in \(where_) – steht jetzt im Feld." + (enter ? " Abgeschickt." : "")) + mark)
         }
         return (true, tr("Typed into \(where_)" + (enter ? " and submitted" : "") + ". The app does not tell whether it is in "
                          + "the field – check the screenshot.",
                          "Getippt in \(where_)" + (enter ? " und abgeschickt" : "") + ". Ob es im Feld steht, verrät die App "
-                         + "nicht – schau aufs Bild."))
+                         + "nicht – schau aufs Bild.") + mark)
     }
 }
 
@@ -525,7 +562,15 @@ extension TextInput {
         return steps.isEmpty ? ([], tr("No key given.", "Keine Taste angegeben.")) : (steps, nil)
     }
 
-    func pressInField(sequence: String, gen: Int) -> (Bool, String) {
+    /// Is this parsed key step Return/Enter (any modifiers)? shift+Return in a normal text area is a line break.
+    static func isReturn(_ code: CGKeyCode, _ flags: CGEventFlags, terminal: Bool) -> Bool {
+        guard Int(code) == kVK_Return || Int(code) == kVK_ANSI_KeypadEnter else { return false }
+        let mods = flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
+        if mods == .maskShift && !terminal { return false }
+        return true
+    }
+
+    func pressInField(sequence: String, gen: Int, allowSubmit: Bool = false) -> (Bool, String) {
         let (steps, error) = TextInput.parse(sequence)
         if let e = error { return (false, e) }
         if IsSecureEventInputEnabled() {
@@ -533,7 +578,8 @@ extension TextInput {
         }
         guard AXIsProcessTrusted(), let f = focus() else { return (false, TextInput.noAccessibility()) }
         if f.secure { return (false, tr("That is a password field. I don't press anything there.", "Das ist ein Passwortfeld. Da drücke ich nichts.")) }
-        if blocklist.matches(f.siteText) { return (false, tr("This site is blocked for me.", "Diese Seite ist für mich gesperrt.")) }
+        if f.blocked { return (false, tr("This site is blocked for me.", "Diese Seite ist für mich gesperrt.")) }
+        if f.payment { return (false, PaymentPages.refusal) }
         // only in real text fields (otherwise Delete/⌘ keys are app commands, e.g. Finder: ⌘⌫ = move to trash)
         guard f.field.isText == true else {
             return (false, tr("Nothing pressed: in “\(f.app)” no text field is active"
@@ -541,9 +587,14 @@ extension TextInput {
                               "Nichts gedrückt: In „\(f.app)“ ist gerade kein Eingabefeld aktiv"
                               + (f.field.description.isEmpty ? "" : " (Fokus liegt auf: \(f.field.description))") + ". Erst ins Feld klicken."))
         }
-        if TextInput.terminals.contains(f.bundle), steps.contains(where: { Int($0.0) == kVK_Return }) {
-            return (false, tr("I don't press Return in a terminal – that would run a command.",
-                              "Im Terminal drücke ich keine Eingabetaste – das würde einen Befehl ausführen."))
+        var usedConsent = false
+        if f.terminal, steps.contains(where: { TextInput.isReturn($0.0, $0.1, terminal: true) || Terminals.runChords.contains($0.3) }) {
+            return (false, ReturnPolicy.terminalRefusal)
+        }
+        if steps.contains(where: { TextInput.isReturn($0.0, $0.1, terminal: false) }) {
+            let rule = ReturnPolicy.allowed(role: f.field.role, inDialog: f.inDialog, terminal: f.terminal, allowSubmit: allowSubmit)
+            if !rule.ok { return (false, ReturnPolicy.refusal) }
+            usedConsent = rule.usedConsent
         }
         for (code, flags, times, _) in steps {
             for _ in 0..<times {
@@ -561,15 +612,16 @@ extension TextInput {
         // report what is in the field now (so the brain can check whether e.g. deleting worked)
         usleep(150_000)
         let name = steps.map { $0.3 + ($0.2 > 1 ? "×\($0.2)" : "") }.joined(separator: " ")
-        if !TextInput.terminals.contains(f.bundle), let e = f.field.element, let v = attr(e, kAXValueAttribute) as? String {
+        let mark = usedConsent ? consentMark("submit") : ""
+        if !f.terminal, let e = f.field.element, let v = attr(e, kAXValueAttribute) as? String {
             let n = v.count
             let shown = n <= 80 ? v : "…" + String(v.suffix(70))
             let state = n == 0 ? tr("The field is empty now.", "Das Feld ist jetzt leer.")
                 : tr("The field now contains \(n) characters: “\(shown)”.", "Im Feld stehen jetzt \(n) Zeichen: „\(shown)“.")
-            return (true, tr("Pressed: \(name). ", "Gedrückt: \(name). ") + state)
+            return (true, tr("Pressed: \(name). ", "Gedrückt: \(name). ") + state + mark)
         }
         return (true, tr("Pressed: \(name). The app does not tell what is in the field now – check the screenshot.",
-                         "Gedrückt: \(name). Was jetzt im Feld steht, verrät die App nicht – schau aufs Bild."))
+                         "Gedrückt: \(name). Was jetzt im Feld steht, verrät die App nicht – schau aufs Bild.") + mark)
     }
 }
 

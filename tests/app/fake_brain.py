@@ -4,7 +4,7 @@ The app starts it exactly like the real brain (APP_BRAIN_CMD). It
   * prints protocol lines (docs/ARCHITECTURE.md) on stdout when a test asks for it,
   * runs the control server on APP_PORT and checks X-App-Token on every request,
   * records every request the app makes, and answers /hub with sample data,
-  * listens on the unix socket TEST_SOCK for test commands (one JSON line in, one JSON line out):
+  * listens on the unix socket APP_TEST_SOCK for test commands (one JSON line in, one JSON line out):
       {"cmd": "send", "msg": {...}, "wait": true, "timeout": 20}  -> the app's /app/result for msg["id"]
       {"cmd": "log"} -> all requests so far     {"cmd": "env"} -> environment + pids
       {"cmd": "clear"}                          {"cmd": "exit", "code": 3} -> exits (crash test)
@@ -21,7 +21,7 @@ PROTO = sys.stdout
 sys.stdout = sys.stderr          # like the real brain: stdout is only for the protocol
 PORT = int(os.environ["APP_PORT"])
 TOKEN = os.environ["APP_TOKEN"]
-SOCK = os.environ["TEST_SOCK"]
+SOCK = os.environ["APP_TEST_SOCK"]
 requests_log = []
 results = {}
 waiters = {}
@@ -100,7 +100,11 @@ def control(conn):
             out = {"ok": True}
         elif cmd == "env":
             out = {"env": {k: v for k, v in os.environ.items() if k.startswith(("APP_", "PYTHON", "ANTHROPIC"))},
-                   "pid": os.getpid(), "ppid": os.getppid()}
+                   "keys": sorted(os.environ), "pid": os.getpid(), "ppid": os.getppid()}
+        elif cmd == "longline":
+            PROTO.write("x" * int(req.get("n", 3_000_000)))       # no newline: an over-long line
+            PROTO.flush()
+            out = {"sent": True}
         elif cmd == "exit":
             f.write((json.dumps({"bye": True}) + "\n").encode()); f.flush()
             os._exit(int(req.get("code", 3)))

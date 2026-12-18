@@ -45,7 +45,8 @@ class LiveEar:
         self.aec = False
         self.gone = False
         self.proc = subprocess.Popen([str(program), "live", "--locale", locale or config.LANG, *extra],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, bufsize=0)
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, bufsize=0,
+                                     env=config.child_env())   # no API key, no token for the ear
         threading.Thread(target=self._read, daemon=True, name="ear-reader").start()
         # Wait for `ready`. A missing speech model is downloaded first (progress events): keep waiting as long as
         # progress keeps arriving (at most 15 min), otherwise give up after start_wait.

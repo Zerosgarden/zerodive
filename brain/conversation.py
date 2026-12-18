@@ -49,7 +49,8 @@ def _sound(path, through_ear=False):
     if through_ear and EAR is not None and EAR.mic_on and EAR.running:
         EAR.play(path)        # through the ear -> removed from the mic again
         return
-    subprocess.Popen(["afplay", "-v", "0.6", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.Popen(["afplay", "-v", "0.6", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     env=config.child_env())
 
 
 def _set_tempo(text):
@@ -351,6 +352,9 @@ def _summary(entries):
 async def handle(session, said, context):
     """One request from the user (runs as its own cancellable task)."""
     print(f"[you]: {said}")
+    # Consent comes only from THIS sentence (never carried over from an interrupted one), and any tool work that
+    # still runs for the previous sentence stops at its next step.
+    tools.set_sentence(said)
     state.set_text(you=said, assistant="")
     state.history_add("user", said)
     if _GOODBYE.match(said.strip()) and len(said.split()) <= 4:
@@ -363,7 +367,6 @@ async def handle(session, said, context):
         await speak(session, clock)
         return
 
-    tools.USER_SENTENCE["text"] = said + (f" {context['interrupted']}" if context.get("both") else "")
     if screen.find_instant(said):
         state.set_status(state.WORKING)
         t0 = time.monotonic()
@@ -771,6 +774,7 @@ def toggle():
         return state.set_active(not before)
     if before or session.busy():
         voice.stop()
+        screen.cancel_work()          # running tool work stops at its next step, right now
         state.set_active(False)
         state.set_text(you="", assistant="")
         session.loop.call_soon_threadsafe(session.all_off, "hotkey")
@@ -796,6 +800,7 @@ def handle_request(path, query):
         return {"active": bool(now_active), "status": state.get_status()}
     if path == "/app/stop":
         voice.stop()
+        screen.cancel_work()
         if session is not None:
             session.loop.call_soon_threadsafe(session.emergency_stop, "Esc Esc")
         return {"ok": True}

@@ -22,10 +22,11 @@ from harness import ROOT, App, check, summary  # noqa: E402
 import Quartz  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
 
-RULES_NONE = {"never": ["buy", "buy now", "kaufen", "jetzt kaufen", "pay", "checkout"],
+RULES_NONE = {"never": ["buy", "buy now", "kaufen", "jetzt kaufen", "pay", "checkout", "acheter", "購入"],
               "needs_consent": ["send", "senden", "delete", "löschen", "sign in", "anmelden"],
-              "allow_submit": False, "blocked": []}
-RULES_SEND_OK = dict(RULES_NONE, needs_consent=["delete", "löschen", "sign in", "anmelden"], allow_submit=True)
+              "allow_submit": False, "consented": {}, "blocked": []}
+RULES_SEND_OK = dict(RULES_NONE, needs_consent=["delete", "löschen", "sign in", "anmelden"], allow_submit=True,
+                     consented={"submit": ["send", "senden"]})
 
 PAGE = """<!doctype html><meta charset=utf-8><title>Hands Test</title>
 <body style="font:18px sans-serif;margin:0;height:3000px">
@@ -34,14 +35,18 @@ PAGE = """<!doctype html><meta charset=utf-8><title>Hands Test</title>
 <button id=buy style="font-size:18px">Buy now</button>
 <button id=send style="font-size:18px">Send</button>
 <span id=dbl style="padding:8px;background:#eee">Double-click here</span>
-<span id=right style="padding:8px;background:#ddf">Right-click here</span><br><br>
+<span id=right style="padding:8px;background:#ddf">Right-click here</span>
+<button id=buyfr style="font-size:18px">Acheter</button>
+<button id=buyjp style="font-size:18px">今すぐ購入</button><br><br>
 <input id=field style="width:300px;font-size:18px" placeholder="Search">
 <textarea id=ta style="width:300px;height:40px"></textarea>
 <div id=dragA style="display:inline-block;width:60px;height:30px;background:#fc8">A</div>
 <div id=dragB style="display:inline-block;width:60px;height:30px;margin-left:120px;background:#8cf">B</div>
+<button id=trash aria-label="Delete" style="width:70px;height:30px;margin-left:40px">Delete</button>
 </div>
 <script>
-window.z={next:0,buy:0,send:0,dbl:0,right:0,enterField:0,enterTa:0,down:null,up:null};
+window.z={next:0,buy:0,send:0,dbl:0,right:0,enterField:0,enterTa:0,down:null,up:null,buyfr:0,buyjp:0};
+buyfr.onclick=()=>z.buyfr++; buyjp.onclick=()=>z.buyjp++;
 next.onclick=()=>z.next++; buy.onclick=()=>z.buy++; send.onclick=()=>z.send++;
 dbl.ondblclick=()=>z.dbl++; right.oncontextmenu=(e)=>{z.right++;e.preventDefault()};
 field.onkeydown=e=>{if(e.key==='Enter')z.enterField++}; ta.onkeydown=e=>{if(e.key==='Enter')z.enterTa++};
@@ -124,7 +129,13 @@ try:
         r = act([{"op": "click", "x": x, "y": y, "line": "click send"}]); time.sleep(0.2)
         check("Send without consent refused", r.get("ok") == "0" and z()["send"] == 0, r.get("text"))
         r = act([{"op": "click", "x": x, "y": y, "line": "click send"}], rules=RULES_SEND_OK); time.sleep(0.2)
-        check("Send with consent clicked", r.get("ok") == "1" and z()["send"] == 1, r.get("text"))
+        check("Send with consent clicked + marked [consent:submit]", r.get("ok") == "1" and z()["send"] == 1
+              and "[consent:submit]" in r.get("text", ""), r.get("text"))
+
+        for sel, word in (("#buyfr", "Acheter"), ("#buyjp", "今すぐ購入")):
+            x, y = centre(sel)
+            r = act([{"op": "click", "x": x, "y": y, "line": f"click {sel}"}]); time.sleep(0.2)
+            check(f"“{word}” refused (never, other language)", r.get("ok") == "0" and z()[sel[1:]] == 0, r.get("text"))
 
         x, y = centre("#dbl")
         r = act([{"op": "click", "x": x, "y": y, "count": 2, "line": "double dbl"}]); time.sleep(0.2)
@@ -148,7 +159,29 @@ try:
         r = act([{"op": "click", "x": x, "y": y, "line": "click ta"}, {"op": "key", "keys": "return", "line": "press return"}]); time.sleep(0.2)
         check("Return in a text area without consent refused", r.get("ok") == "0" and z()["enterTa"] == 0, r.get("text"))
         r = act([{"op": "key", "keys": "return", "line": "press return"}], rules=RULES_SEND_OK); time.sleep(0.2)
-        check("Return in a text area with allow_submit", r.get("ok") == "1" and z()["enterTa"] == 1, r.get("text"))
+        check("Return in a text area with allow_submit, marked [consent:submit]", r.get("ok") == "1" and z()["enterTa"] == 1
+              and "[consent:submit]" in r.get("text", ""), r.get("text"))
+        r = act([{"op": "key", "keys": "ctrl+return", "line": "press ctrl+return"}]); time.sleep(0.2)
+        check("ctrl+Return in a text area without consent refused", r.get("ok") == "0" and z()["enterTa"] == 1, r.get("text"))
+        page.evaluate("ta.value=''")
+        r = app.request({"type": "type_text", "text": "line\rbreak", "enter": False}); time.sleep(0.3)
+        check("type_text: a lone \\r is stripped (no Return)", r.get("ok") == "1" and page.evaluate("ta.value") == "linebreak"
+              and z()["enterTa"] == 1, f"{r.get('text')} value={page.evaluate('ta.value')!r}")
+        r = app.request({"type": "keys", "sequence": "return"}); time.sleep(0.2)
+        check("keys: Return in a text area without allow_submit refused", r.get("ok") == "0" and z()["enterTa"] == 1, r.get("text"))
+        r = app.request({"type": "keys", "sequence": "return", "allow_submit": True}); time.sleep(0.2)
+        check("keys: Return with allow_submit, marked", r.get("ok") == "1" and z()["enterTa"] == 2
+              and "[consent:submit]" in r.get("text", ""), r.get("text"))
+        r = app.request({"type": "type_text", "text": "hi", "enter": True}); time.sleep(0.2)
+        check("type_text enter in a text area without allow_submit refused (nothing typed)", r.get("ok") == "0"
+              and z()["enterTa"] == 2, r.get("text"))
+        # Return/Space on a focused button: same word checks as a click
+        page.evaluate("buy.focus()"); time.sleep(0.2)
+        r = act([{"op": "key", "keys": "space", "line": "press space"}], rules=RULES_SEND_OK); time.sleep(0.2)
+        check("Space on a focused “Buy now” refused", r.get("ok") == "0" and z()["buy"] == 0, r.get("text"))
+        page.evaluate("next.focus()"); time.sleep(0.2)
+        r = act([{"op": "key", "keys": "return", "line": "press return"}]); time.sleep(0.2)
+        check("Return on a focused button without consent refused", r.get("ok") == "0", r.get("text"))
 
         # type_text / keys messages (the text_tippen / tasten_druecken path)
         x, y = centre("#field")
@@ -166,6 +199,11 @@ try:
         box = page.evaluate("(()=>{const r=dragB.getBoundingClientRect();return [r.left,r.top,r.right,r.bottom]})()")
         check("drag ends on B", r.get("ok") == "1" and zz["up"] and box[0] <= zz["up"][0] <= box[2] and box[1] <= zz["up"][1] <= box[3],
               f"{r.get('text')} up={zz['up']} B={box}")
+        xt, yt = centre("#trash")
+        page.evaluate("z.up=null")
+        r = act([{"op": "drag", "x": xa, "y": ya, "x2": xt, "y2": yt, "line": "drag to delete"}]); time.sleep(0.2)
+        check("drag onto “Delete” without consent refused (drop target checked)", r.get("ok") == "0" and z()["up"] is None,
+              r.get("text"))
 
         r = act([{"op": "scroll", "dx": 0, "dy": 400, "line": "scroll down"}]); time.sleep(0.5)
         y1 = page.evaluate("window.scrollY")
@@ -245,6 +283,37 @@ try:
             subprocess.run(["screencapture", "-x", str(ROOT / "build/previews/drawing.png")])
         r = app.request({"type": "draw", "w": W, "h": H, "shapes": []})
         check("clear drawings", r.get("ok") == "1", r.get("text"))
+
+        # payment page (served locally under /checkout/): never click or type there
+        import http.server
+        import socketserver
+
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                raw = PAGE.replace("Hands Test", "Shop").encode()
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+
+            def log_message(self, *a):
+                pass
+        srv = socketserver.TCPServer(("127.0.0.1", 8785), Page)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            page.goto("http://127.0.0.1:8785/checkout/")
+            time.sleep(0.8)
+            bring_front(pid)
+            r = app.request({"type": "screenshot", "max_edge": 1280, "quality": 0.7})
+            i3 = json.loads(r["text"]) if r.get("ok") == "1" else {}
+            if i3.get("path"):
+                os.unlink(i3["path"])
+            x, y = centre("#next")
+            r = act([{"op": "click", "x": x, "y": y, "line": "click next"}]); time.sleep(0.2)
+            check("payment page: click refused", r.get("ok") == "0" and z()["next"] == 0, r.get("text"))
+            x, y = centre("#field")
+            r = app.request({"type": "type_text", "text": "4111", "enter": False, "click": [x, y, W, H]}); time.sleep(0.2)
+            check("payment page: typing refused", r.get("ok") == "0" and page.evaluate("field.value") == "", r.get("text"))
+        finally:
+            srv.shutdown(); srv.server_close()
         b.close()
 finally:
     app.close()

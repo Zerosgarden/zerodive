@@ -169,8 +169,10 @@ struct HubView: View {
                     Text(Product.name)
                         .font(.system(size: 22, weight: .semibold, design: .rounded))
                         .foregroundStyle(Color.white)
-                    Text(m.reachable ? hubStatusText(m.state) : tr("\(Product.name) is not responding right now",
-                                                                    "\(Product.name) antwortet gerade nicht"))
+                    Text(m.reachable ? hubStatusText(m.state)
+                         : brain.failed ? tr("\(Product.name) could not start – see the logs (menu bar)",
+                                             "\(Product.name) startet nicht – siehe Protokoll (Menüleiste)")
+                         : tr("\(Product.name) is not responding right now", "\(Product.name) antwortet gerade nicht"))
                         .font(.system(size: 13))
                         .foregroundStyle(Color.white.opacity(0.58))
                 }

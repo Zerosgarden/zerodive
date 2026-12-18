@@ -113,14 +113,14 @@ class AppLink:
                 entry[0].set()
 
     # --- the requests from docs/ARCHITECTURE.md ---
-    def type_text(self, text, enter=False, timeout=8.0, click=None):
-        data = {"text": text, "enter": bool(enter)}
+    def type_text(self, text, enter=False, timeout=8.0, click=None, allow_submit=False):
+        data = {"text": text, "enter": bool(enter), "allow_submit": bool(allow_submit)}
         if click:
             data["click"] = [float(v) for v in click]
         return self.request("type_text", data, timeout + len(text) / 300)
 
-    def keys(self, sequence, timeout=8.0, click=None):
-        data = {"sequence": sequence}
+    def keys(self, sequence, timeout=8.0, click=None, allow_submit=False):
+        data = {"sequence": sequence, "allow_submit": bool(allow_submit)}
         if click:
             data["click"] = [float(v) for v in click]
         return self.request("keys", data, timeout)

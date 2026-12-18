@@ -26,7 +26,7 @@ def app_binary():
 
 
 class App:
-    def __init__(self, extra_args=(), defaults=None, python=sys.executable):
+    def __init__(self, extra_args=(), defaults=None, python=sys.executable, extra_env=None):
         self.tmp = Path(tempfile.mkdtemp(prefix="apptest-", dir="/tmp"))
         self.sock = str(self.tmp / "b.sock")
         subprocess.run(["defaults", "delete", SUITE], capture_output=True)
@@ -36,9 +36,10 @@ class App:
             else:
                 subprocess.run(["defaults", "write", SUITE, k, str(v)], check=True)
         env = dict(os.environ, APP_NAME=NAME, APP_DEFAULTS_SUITE=SUITE, APP_NO_KEYCHAIN="1", APP_SKIP_ONBOARDING="1",
-                   TEST_SOCK=self.sock, APP_BRAIN_CMD=f'"{python}" "{HERE / "fake_brain.py"}"',
+                   APP_TEST_SOCK=self.sock, APP_BRAIN_CMD=f'"{python}" "{HERE / "fake_brain.py"}"',
                    APP_EAR=str(ROOT / "app/.build/debug/Ear"))
         env.pop("ANTHROPIC_API_KEY", None)
+        env.update(extra_env or {})
         self.proc = subprocess.Popen([str(app_binary()), *extra_args], env=env, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, bufsize=1)
         self.log = []

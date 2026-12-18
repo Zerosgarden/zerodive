@@ -30,6 +30,10 @@ final class SettingsModel: ObservableObject {
     @Published var accessibility = false
     @Published var input = false
     @Published var blockedText = Settings.blockedSites.joined(separator: "\n")
+    /// Entries the blocklist cannot use (shown as a warning): no dot and shorter than 3 letters, or not a host name
+    var rejectedSites: [String] {
+        Blocklist.entries(blockedText.split(whereSeparator: { $0 == "\n" || $0 == "," }).map(String.init)).rejected
+    }
     @Published var brightness = Settings.brightness
     @Published var motion = Settings.motion
     @Published var pulse = Settings.pulse
@@ -202,6 +206,15 @@ struct SettingsView: View {
                                     "Ein Sprachassistent, der deinen Bildschirm sieht und für dich klicken und tippen kann. Vier kurze "
                                     + "Schritte, dann die rechte ⌥-Taste antippen und sprechen."))
                                 .font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Text(tr("What leaves your Mac: what you say is recognized on your Mac and sent as text to Anthropic's "
+                                    + "Claude API. A screenshot is sent along only when a request needs the screen. Spoken answers "
+                                    + "are sent as text to Microsoft's online voice – choose “System voice” to keep them on your Mac.",
+                                    "Was deinen Mac verlässt: Was du sagst, wird auf deinem Mac erkannt und als Text an Anthropics "
+                                    + "Claude-API geschickt. Ein Bildschirmfoto geht nur mit, wenn eine Bitte den Bildschirm braucht. "
+                                    + "Gesprochene Antworten gehen als Text an Microsofts Online-Stimme – mit „Mac-Stimme“ bleiben "
+                                    + "sie auf deinem Mac."))
+                                .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 4)
                         }
                         .padding(.bottom, 4)
                     }
@@ -233,6 +246,11 @@ struct SettingsView: View {
                             Text(tr("System voice (offline)", "Mac-Stimme (offline)")).tag(Voices.system)
                         }
                         .frame(maxWidth: 320)
+                        Text(m.voice == Voices.system
+                             ? tr("The Mac's own voice: answers never leave your Mac.", "Die Mac-eigene Stimme: Antworten verlassen deinen Mac nicht.")
+                             : tr("Online voice: each answer is sent as text to Microsoft's speech service.",
+                                  "Online-Stimme: jede Antwort geht als Text an Microsofts Sprachdienst."))
+                            .font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
                     }
 
                     NumberedSection("2", tr("Anthropic API key", "Anthropic-API-Schlüssel")) {
@@ -278,6 +296,12 @@ struct SettingsView: View {
                             .font(.system(size: 12.5, design: .monospaced))
                             .frame(height: 70)
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3)))
+                        if !m.rejectedSites.isEmpty {
+                            Text(tr("Ignored (use a domain like bank.example, or a word with at least 3 letters): ",
+                                    "Wird ignoriert (eine Domain wie bank.example oder ein Wort mit mindestens 3 Buchstaben): ")
+                                 + m.rejectedSites.joined(separator: ", "))
+                                .font(.system(size: 11.5)).foregroundStyle(Color.orange).fixedSize(horizontal: false, vertical: true)
+                        }
                         Text(tr("Always on: never presses buy/pay buttons; sends, deletes or signs in only when you say so yourself.",
                                 "Immer an: drückt nie Kaufen-/Bezahlen-Knöpfe; sendet, löscht oder meldet an nur, wenn du es selbst sagst."))
                             .font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)

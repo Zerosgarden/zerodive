@@ -1,7 +1,8 @@
 """The Mac tools for Claude (in-process MCP server "mac"): screenshot, act, draw, stop, type_text, press_keys.
 
 Safety is enforced in screen.py and again in the app (never buy/pay; send/delete/sign in/quit only with the
-user's own consent; blocked sites). USER_SENTENCE holds what the user just said – the consent rules read it."""
+user's own consent; blocked sites). screen.SENTENCE holds what the user just said – the consent rules read it, and
+a consent that was used once (Return to send, a "Delete" button …) is used up for the rest of that sentence."""
 
 import asyncio
 import time
@@ -11,7 +12,6 @@ from claude_agent_sdk import create_sdk_mcp_server, tool
 from . import i18n, screen, state
 
 LINK = None                                  # app_link.AppLink
-USER_SENTENCE = {"text": ""}                 # the user's current sentence (consents: "send it", "delete …")
 LAST_TYPED = {"t": 0.0, "text": ""}          # what type_text last put into a field ("delete that again")
 TOOL_RUNS = {"n": 0}
 
@@ -27,6 +27,23 @@ def connect(link):
 
 def _started():
     TOOL_RUNS["n"] += 1
+
+
+def set_sentence(text):
+    """A new user sentence: fresh consents (nothing carries over), running work of the old one stops."""
+    screen.SENTENCE.set(text)
+
+
+def _granted():
+    said, consumed, gen = screen.SENTENCE.snapshot()
+    return screen.granted(said, consumed), gen
+
+
+def _spend(info, groups, gen):
+    """Record consents the app reports as used ("[consent:x]") plus `groups`; return the text without markers."""
+    marked, text = screen.used_consents(info)
+    screen.SENTENCE.consume(marked | set(groups), gen)
+    return text
 
 
 def _confirm(sentence):
@@ -119,7 +136,7 @@ async def t_act(args):
         return off
     _working()
     try:
-        ok, results = await asyncio.to_thread(screen.run_lines, args.get("lines", ""), USER_SENTENCE["text"])
+        ok, results = await asyncio.to_thread(screen.run_lines, args.get("lines", ""))
     except screen.ScreenError as e:
         _work_done()
         return _text(str(e), error=True)
@@ -178,11 +195,13 @@ async def t_type_text(args):
     off = _hands_off()
     if off:
         return off
-    text = str(args.get("text") or "")
+    text = screen.clean_text(str(args.get("text") or ""))
     enter = bool(args.get("enter"))
-    if enter and "submit" not in screen.consents(USER_SENTENCE["text"]):
-        return _text("Sending (enter=true) only if the user says send/submit/enter – they did not in this sentence. "
-                     "Type without enter.", error=True)
+    given, gen = _granted()
+    work = screen.work_generation()
+    if enter and "submit" not in given:
+        return _text("Sending (enter=true) only if the user says send/submit/enter in this sentence (and only once) – "
+                     "type without enter.", error=True)
     click, error = _click(args)
     if error:
         return error
@@ -191,11 +210,14 @@ async def t_type_text(args):
         return _text(reason, error=True)
     if LINK is None:
         return _text(i18n.t("app_missing"), error=True)
+    if screen.cancelled(work):
+        return _text(i18n.t("work_cancelled"), error=True)
     _working()
     try:
-        ok, info = await asyncio.to_thread(LINK.type_text, text, enter, 8.0, click)
+        ok, info = await asyncio.to_thread(LINK.type_text, text, enter, 8.0, click, "submit" in given)
     finally:
         _work_done()
+    info = _spend(info, {"submit"} if ok and enter else set(), gen)
     if ok:
         LAST_TYPED.update(t=time.monotonic(), text=text)
         if info.startswith("in_field") or "now in the field" in info or "steht jetzt im Feld" in info:
@@ -222,19 +244,25 @@ async def t_press_keys(args):
     if off:
         return off
     sequence = str(args.get("keys") or "").strip()
-    if any(p.split("*")[0] in ("return", "enter") for p in sequence.lower().split()) \
-            and "submit" not in screen.consents(USER_SENTENCE["text"]):
-        return _text("Return (send) only if the user says send/submit/enter.", error=True)
+    given, gen = _granted()
+    work = screen.work_generation()
+    returns = any(p.split("*")[0].split("+")[-1] in ("return", "enter") for p in sequence.lower().split())
+    if returns and "submit" not in given:
+        return _text("Return (send) only if the user says send/submit/enter in this sentence (and only once).",
+                     error=True)
     click, error = _click(args)
     if error:
         return error
     if LINK is None:
         return _text(i18n.t("app_missing"), error=True)
+    if screen.cancelled(work):
+        return _text(i18n.t("work_cancelled"), error=True)
     _working()
     try:
-        ok, info = await asyncio.to_thread(LINK.keys, sequence, 8.0, click)
+        ok, info = await asyncio.to_thread(LINK.keys, sequence, 8.0, click, "submit" in given)
     finally:
         _work_done()
+    info = _spend(info, {"submit"} if ok and returns else set(), gen)
     if ok:
         _confirm(keys_sentence(sequence))
     return _text(info, error=not ok)

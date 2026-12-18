@@ -11,6 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 PATHS = ("/toggle", "/app/stop", "/app/result", "/hub", "/hub/open", "/hub/say", "/hub/setting")
+SOCKET_TIMEOUT = 10        # s: an idle or slow connection is dropped
+MAX_HANDLERS = 16          # at most this many requests at the same time, more are refused at once
 
 
 def host_ok(host, port):
@@ -23,6 +25,8 @@ def start(port, token, handle):
     secret = token.encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = SOCKET_TIMEOUT
+
         def _json(self, obj, code=200):
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
@@ -60,8 +64,27 @@ def start(port, token, handle):
         def log_message(self, *args):
             pass
 
+    class BoundedServer(ThreadingHTTPServer):
+        slots = threading.BoundedSemaphore(MAX_HANDLERS)
+
+        def process_request(self, request, client_address):
+            if not self.slots.acquire(blocking=False):
+                self.shutdown_request(request)     # too many at once: drop this connection
+                return
+            try:
+                super().process_request(request, client_address)
+            except Exception:
+                self.slots.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self.slots.release()
+
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        server = BoundedServer(("127.0.0.1", port), Handler)
     except OSError as e:
         print(f"[control] port {port} is taken ({e})")
         return None

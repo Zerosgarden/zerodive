@@ -85,7 +85,8 @@ def system_voice_name():
         return _system_voice["name"]
     _system_voice["checked"] = True
     try:
-        out = subprocess.run(["say", "-v", "?"], capture_output=True, text=True, timeout=5).stdout
+        out = subprocess.run(["say", "-v", "?"], capture_output=True, text=True, timeout=5,
+                             env=config.child_env()).stdout
     except Exception:
         return None
     want = config.LANG.replace("-", "_").lower()
@@ -115,7 +116,7 @@ def system_say(sentence, path):
     name = system_voice_name()
     if name:
         cmd += ["-v", name]
-    subprocess.run(cmd + ["--", sentence], capture_output=True, timeout=30, check=True)
+    subprocess.run(cmd + ["--", sentence], capture_output=True, timeout=30, check=True, env=config.child_env())
     return path
 
 
@@ -474,7 +475,8 @@ class Speaker:
                     ear_ids.append(ear.play(path))  # queues seamlessly
                     continue
                 self._afplay = await asyncio.to_thread(
-                    lambda: subprocess.Popen(["afplay", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                    lambda: subprocess.Popen(["afplay", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                             env=config.child_env()))
                 while self._afplay.poll() is None:
                     if self._stopped(u):
                         self._afplay.terminate()

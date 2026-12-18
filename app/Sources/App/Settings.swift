@@ -73,13 +73,12 @@ enum Keychain {
     static let account = "anthropic-api-key"
 
     static var apiKey: String? {
-        var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Product.bundleID,
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Product.bundleID,
                                     kSecAttrAccount as String: account, kSecReturnData as String: true,
                                     kSecMatchLimit as String: kSecMatchLimitOne]
         if ProcessInfo.processInfo.environment["APP_NO_KEYCHAIN"] == "1" { return nil }
         var out: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
-        query.removeAll()
         let key = String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return key?.isEmpty == false ? key : nil
     }
@@ -93,7 +92,7 @@ enum Keychain {
         guard !trimmed.isEmpty else { return true }
         var add = base
         add[kSecValueData as String] = Data(trimmed.utf8)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly   // never in backups/other Macs
         return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 }

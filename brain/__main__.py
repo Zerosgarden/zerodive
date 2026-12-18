@@ -12,6 +12,10 @@ from . import app_link
 _PROTO = None if sys.stdout.isatty() else app_link.claim_stdout()
 
 import asyncio  # noqa: E402
+import warnings  # noqa: E402
+
+# The mac tools are allowed on purpose (they carry their own checks); WebFetch still goes through can_use_tool.
+warnings.filterwarnings("ignore", message="can_use_tool will not be invoked")
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient  # noqa: E402
 
@@ -37,10 +41,36 @@ def _watch_parent():
     threading.Thread(target=run, daemon=True, name="parent-watch").start()
 
 
+def _claude_env():
+    """Environment for the Claude CLI: own config dir (no ~/.claude hooks/MCP servers/permission rules, no
+    transcripts in ~/.claude), no control-server token. APP_KEEP_CLAUDE_CONFIG=1 is for local development only."""
+    env = {"ENABLE_TOOL_SEARCH": "false", "APP_TOKEN": ""}
+    if os.environ.get("APP_KEEP_CLAUDE_CONFIG") != "1":
+        env["CLAUDE_CONFIG_DIR"] = str(config.private_dir(config.CLAUDE_DIR))
+    return env
+
+
+def _clean_transcripts(max_age_days=1.0):
+    """Session transcripts (may contain screenshots and what the user said) are kept at most a day."""
+    root = config.CLAUDE_DIR / "projects"
+    if not root.is_dir():
+        return 0
+    limit, removed = time.time() - max_age_days * 86400, 0
+    for f in root.rglob("*"):
+        try:
+            if f.is_file() and f.stat().st_mtime < limit:
+                f.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def _options():
-    config.SUPPORT.mkdir(parents=True, exist_ok=True)
-    common = dict(thinking={"type": "adaptive"}, cwd=str(config.SUPPORT), env={"ENABLE_TOOL_SEARCH": "false"},
-                  can_use_tool=safety.can_use_tool)
+    config.private_dir(config.SUPPORT)
+    common = dict(thinking={"type": "adaptive"}, cwd=str(config.SUPPORT), env=_claude_env(),
+                  can_use_tool=safety.can_use_tool,
+                  setting_sources=[])          # load NO user/project/local settings (hooks, MCP servers, rules)
     assistant = ClaudeAgentOptions(
         model=config.MODEL, effort=config.EFFORT,
         # only these built-in tools exist at all (no Bash, no file tools); WebFetch goes through the guard
@@ -88,6 +118,9 @@ async def _run():
 
 def main():
     config.load_settings()
+    removed = _clean_transcripts()
+    if removed:
+        print(f"[brain] removed {removed} old transcript file(s)")
     link = app_link.AppLink(_PROTO, on_gone=lambda: os._exit(0))
     conversation.LINK = link
     screen.connect(link)

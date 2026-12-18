@@ -49,10 +49,13 @@ else
   echo "• no embedded Python (set EMBED_PYTHON=1 to embed it) – the app will only start a brain via APP_BRAIN_CMD"
 fi
 
-# ---- Ad-hoc signature, inside out (nested code first, the bundle last) ----
+# ---- Ad-hoc signature, inside out (nested code first, the bundle last). Any signing error stops the build. ----
 if [[ -d "$APP/Contents/Resources/python" ]]; then
-  find "$APP/Contents/Resources/python" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -111 \) -print0 \
-    | xargs -0 -n 50 codesign --force --sign - --timestamp=none 2>/dev/null || true
+  while IFS= read -r -d '' f; do
+    if file -b "$f" | grep -q "Mach-O"; then
+      codesign --force --sign - --timestamp=none "$f"
+    fi
+  done < <(find "$APP/Contents/Resources/python" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -111 \) -print0)
 fi
 codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/${APP_NAME}Ear"
 codesign --force --sign - --timestamp=none --identifier "$BUNDLE_ID" "$APP"

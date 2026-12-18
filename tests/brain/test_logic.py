@@ -271,10 +271,10 @@ class ToolTests(unittest.TestCase):
         self.assertIsNone(tools.keys_sentence("left*3"))
 
     def test_type_text_needs_consent_for_enter(self):
-        tools.USER_SENTENCE["text"] = "schreib hallo"
+        tools.set_sentence("schreib hallo")
         result = asyncio.run(tools.t_type_text.handler({"text": "hallo", "enter": True}))
         self.assertTrue(result.get("is_error"))
-        tools.USER_SENTENCE["text"] = ""
+        tools.set_sentence("")
 
 
 class SafetyTests(unittest.TestCase):

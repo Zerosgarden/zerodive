@@ -79,27 +79,60 @@ enum AssistantState: String {
     }
 }
 
+/// A log file only the user can read (folder 0700, file 0600), rotated at `limit` bytes (one old file is kept as
+/// <name>.1). Thread-safe.
+final class LogFile {
+    let url: URL
+    let limit: UInt64
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    private var size: UInt64 = 0
+
+    init(_ url: URL, limit: UInt64 = 5 * 1024 * 1024) {
+        self.url = url
+        self.limit = limit
+    }
+
+    private func open() {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
+        chmod(url.path, 0o600)
+        handle = try? FileHandle(forWritingTo: url)
+        size = (try? handle?.seekToEnd()) ?? 0
+    }
+
+    func write(_ data: Data) {
+        lock.lock(); defer { lock.unlock() }
+        if handle == nil { open() }
+        if size + UInt64(data.count) > limit {
+            try? handle?.close()
+            handle = nil
+            let old = URL(fileURLWithPath: url.path + ".1")
+            try? FileManager.default.removeItem(at: old)
+            try? FileManager.default.moveItem(at: url, to: old)
+            open()
+        }
+        handle?.write(data)
+        size += UInt64(data.count)
+    }
+}
+
 /// App log: stdout (development) and ~/Library/Logs/<name>/app.log (built app).
 enum Log {
     static let folder: URL = {
         let f = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/\(Product.name)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: f, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: f, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        chmod(f.path, 0o700)
         return f
     }()
     private static let lock = NSLock()
-    private static let file: FileHandle? = {
-        let url = folder.appendingPathComponent("app.log")
-        if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
-        let h = try? FileHandle(forWritingTo: url)
-        _ = try? h?.seekToEnd()
-        return h
-    }()
+    private static let file = LogFile(folder.appendingPathComponent("app.log"))
 
     static func info(_ text: String) {
         let line = "[app] " + text
         lock.lock(); defer { lock.unlock() }
         print(line); fflush(stdout)
-        if Product.isBundled, let d = (stamp() + " " + line + "\n").data(using: .utf8) { file?.write(d) }
+        if Product.isBundled, let d = (stamp() + " " + line + "\n").data(using: .utf8) { file.write(d) }
     }
 
     private static func stamp() -> String {

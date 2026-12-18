@@ -115,7 +115,7 @@ def start_brain(folder, script=(), extra_env=None, port=None):
     return proc, port
 
 
-def wait_port(port, timeout=10):
+def wait_port(port, timeout=30):   # a cold first start (imports, bytecode) can take a while
     end = time.time() + timeout
     while time.time() < end:
         try:
@@ -165,7 +165,7 @@ class BrainEndToEnd(unittest.TestCase):
         self.assertIsNotNone(act, self.log())
         self.assertEqual(act["steps"][0]["op"], "scroll")
         self.assertEqual(act["steps"][0]["dy"], 400)
-        self.assertEqual(set(act["rules"]), {"never", "needs_consent", "allow_submit", "blocked"})
+        self.assertEqual(set(act["rules"]), {"never", "needs_consent", "allow_submit", "consented", "blocked"})
         self.assertIsNotNone(app.wait(lambda m: m.get("type") == "state" and m["assistant"] == "Runter gescrollt."),
                              self.log())
         self.assertIsNotNone(app.wait(lambda m: m.get("type") == "state"

@@ -91,7 +91,31 @@ def setting(key):
     return _settings.get(key, True)
 
 
+def private_dir(path):
+    """Create a folder only the user can read (0700), also when it already existed with looser rights."""
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
 def cache_dir(name):
-    base = Path.home() / "Library" / "Caches" / APP_NAME / name
-    base.mkdir(parents=True, exist_ok=True)
-    return base
+    return private_dir(Path.home() / "Library" / "Caches" / APP_NAME / name)
+
+
+# The app writes screenshots here (screen-<digits>.jpg); the brain reads and deletes them.
+SHOTS = Path.home() / "Library" / "Caches" / APP_NAME / "screenshots"
+# Claude's own state (sessions, transcripts) lives in the app's support folder, never in ~/.claude, so no user
+# hooks, MCP servers or permission rules from a Claude Code install can load into the assistant.
+CLAUDE_DIR = SUPPORT / "claude"
+
+# Child processes (ear, afplay, say, osascript, open) do not need secrets.
+_SECRET_PREFIXES = ("ANTHROPIC_", "AWS_", "GOOGLE_", "AZURE_", "CLOUD_ML_", "CLAUDE_CODE_", "VERTEX_")
+_SECRET_NAMES = {"APP_TOKEN", "CLAUDE_CONFIG_DIR", "GITHUB_TOKEN", "GH_TOKEN"}
+
+
+def child_env():
+    return {k: v for k, v in os.environ.items()
+            if k not in _SECRET_NAMES and not k.startswith(_SECRET_PREFIXES)}

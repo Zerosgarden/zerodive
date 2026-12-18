@@ -34,15 +34,32 @@ The brain keeps the original `sys.stdout` for this protocol and redirects everyt
 | `type` | fields | meaning |
 |---|---|---|
 | `state` | `active, status, you, assistant, seq` | glow/caption/hub. `status` ∈ `sleeping`, `listening`, `thinking`, `working`, `speaking`. `you` = what the user said, `assistant` = what the assistant says, `seq` increments when the texts change |
-| `type_text` | `id, text, enter, click?` | type into the focused field. `click` = `[x, y, w, h]` (pixel in the last screenshot + its size): click that text field first |
-| `keys` | `id, sequence, click?` | key sequence inside a text field, fixed allow list (`"cmd+a delete"`, `"delete*10"`) |
-| `screenshot` | `id, max_edge, quality` | result text = JSON `{path, w, h, app, window, mouse}` (JPEG file, the brain reads and deletes it) |
-| `act` | `id, w, h, steps, rules` | `steps`: list of `{op, line, …}` with `op` ∈ `click {x,y,button,count}`, `move {x,y}`, `drag {x,y,x2,y2}`, `scroll {x?,y?,dx,dy}`, `key {keys}`, `type {text}`, `wait {ms}`. `rules`: `{never:[words], needs_consent:[words], allow_submit:bool, blocked:[sites]}` |
+| `type_text` | `id, text, enter, allow_submit, click?` | type into the focused field. `click` = `[x, y, w, h]` (pixel in the last screenshot + its size): click that text field first. `allow_submit` = the user consented to sending in this sentence |
+| `keys` | `id, sequence, allow_submit, click?` | key sequence inside a text field, fixed allow list (`"cmd+a delete"`, `"delete*10"`) |
+| `screenshot` | `id, max_edge, quality` | result text = JSON `{path, w, h, app, window, mouse}`. The JPEG is `~/Library/Caches/<APP_NAME>/screenshots/screen-<digits>.jpg` (random per-launch prefix + id); the brain accepts no other path, reads the file once and deletes it; the app deletes files nobody picked up after 30 s and sweeps the folder at start |
+| `act` | `id, w, h, steps, rules` | `steps`: list of `{op, line, …}` with `op` ∈ `click {x,y,button,count}`, `move {x,y}`, `drag {x,y,x2,y2}`, `scroll {x?,y?,dx,dy}`, `key {keys}`, `type {text}`, `wait {ms}`. `rules`: `{never:[words], needs_consent:[words], allow_submit:bool, consented:{group:[words]}, blocked:[sites]}` |
 | `draw` | `id, w, h, shapes` | guide overlay, never clicks. `shapes`: `{shape: point {x,y,label}, circle {x,y,r}, arrow {x,y,x2,y2}, box {x,y,w,h}}`; empty list = clear |
 | `blocklist` | `sites` | blocked sites, the app re-checks them before every click/keystroke |
 | `cancel` | – | stop typing/acting now, remove drawings |
 
 Every request with an `id` is answered by the app with `/app/result` (below), text in the user's language.
+When an action was allowed only because of the user's consent (a button from `consented`, Return with
+`allow_submit`), the app appends ` [consent:<group>]` to that result line. The brain removes the marker and treats
+that consent as used up for the rest of the sentence (consent never carries over to the next sentence and is void
+if the sentence contains a negation).
+
+### Safety rules the app enforces itself (before every click/keystroke)
+
+* never-words on the element under the click (and under the drop point of a drag; word-boundary match, plain
+  substring for languages without spaces), re-checked right before the click; needs-consent words only with consent;
+* no clicks, typing or keys on payment/checkout pages (payment hosts or checkout-like paths) or blocked sites
+  (entries with a dot = domains incl. subdomains, others = words of at least 3 letters);
+* Return (any modifier) only in a single-line text/search field outside a dialog, otherwise only with `allow_submit`;
+  Return/Space on a focused button and Return with a default button get the same word checks as a click;
+* terminals (Terminal, iTerm2, Warp, kitty, Alacritty, Ghostty, WezTerm, Hyper, Tabby, and integrated terminals whose
+  focused element is labelled "terminal"): never Return in any form, never `ctrl+m/j/o`, never text with line breaks;
+* typed text loses control characters (a lone `\r`, U+2028/2029/0085, bidi overrides);
+* no password fields / Secure Input; nothing is clicked without the Accessibility permission.
 
 ### app → brain: HTTP GET `http://127.0.0.1:$APP_PORT/<path>` with header `X-App-Token: $APP_TOKEN`
 
@@ -56,8 +73,8 @@ Every request with an `id` is answered by the app with `/app/result` (below), te
 | `/hub/say?text=` | text typed into the hub, handled like speech |
 | `/hub/setting?name=voice|hands&value=1|0` | switches that live in the brain |
 
-The server binds `127.0.0.1` only, checks the `Host` header, requires the token on every path and never sends CORS
-headers.
+The server binds `127.0.0.1` only, checks the `Host` header, requires the token on every path, never sends CORS
+headers, drops idle connections after 10 s and serves at most 16 requests at a time.
 
 ### brain ↔ ear
 
@@ -85,8 +102,19 @@ headers.
 | `APP_SUPPORT` | `~/Library/Application Support/<APP_NAME>` (settings.json, caches) |
 | `APP_PARENT_PID` | the app's pid – the brain exits when the app is gone |
 | `APP_BLOCKED` | comma-separated blocked sites from the settings |
-| `ANTHROPIC_API_KEY` | from the Keychain (service = bundle id). Cloud alternatives (`CLAUDE_CODE_USE_BEDROCK=1` …) pass through |
+| `ANTHROPIC_API_KEY` | from the Keychain (service = bundle id, `WhenUnlockedThisDeviceOnly`). Cloud alternatives (`CLAUDE_CODE_USE_BEDROCK=1` …) pass through |
 | `APP_MODEL`, `APP_EFFORT` | optional overrides (default `claude-opus-5-5`, `low`) |
+
+The brain gets an **allow-list** environment, not the app's whole environment: `PATH HOME USER LOGNAME LANG LC_*
+TMPDIR SHELL TERM`, proxies, `APP_*`, `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_*`, and cloud
+credentials (`AWS_*`, `GOOGLE_*`/`CLOUD_ML_*`, `AZURE_*`) only when the matching `CLAUDE_CODE_USE_*` is set.
+Development overrides (`APP_BRAIN_CMD`, `APP_EAR`, `APP_EAR_ARGS`, `APP_RESTART_DELAY` …) are ignored in a bundled
+app. The brain starts the ear, `afplay`, `say`, `osascript` and `open` without the API key or the token. The Claude CLI
+runs with `setting_sources=[]` and `CLAUDE_CONFIG_DIR=$APP_SUPPORT/claude` (0700) – no hooks, MCP servers or
+permission rules from a Claude Code install – and transcripts older than a day are deleted at start.
+
+A crashed brain is restarted at most every 10 s; after 5 crashes within 2 minutes the app stops and shows an error in
+the menu bar and the hub. Logs (`~/Library/Logs/<APP_NAME>`, folder 0700, files 0600) rotate at 5 MB.
 
 ## Development (without building the .app)
 

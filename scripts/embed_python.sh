@@ -4,8 +4,8 @@
 #   scripts/embed_python.sh build/<APP_NAME>.app
 #
 # Python comes from python-build-standalone (official Astral builds), pinned by version AND SHA-256.
-# Python packages are pinned in requirements.lock; wheels are downloaded once into build/wheels and every
-# wheel's SHA-256 is checked against PyPI's published digest before anything is installed.
+# Python packages are pinned in requirements.lock by version AND wheel SHA-256 (pip --require-hashes); wheels
+# are downloaded once into build/wheels and additionally checked against PyPI's published digests.
 set -euo pipefail
 
 APP="${1:?usage: embed_python.sh path/to/App.app}"
@@ -36,12 +36,12 @@ echo "• python: $("$PY" --version)"
 # 2) Wheels (download once), then verify against PyPI digests
 if [[ -z "$(ls -A "$WHEELS" 2>/dev/null)" ]]; then
   echo "• downloading wheels"
-  "$PY" -m pip download --quiet --only-binary=:all: --dest "$WHEELS" -r "$ROOT/requirements.lock"
+  "$PY" -m pip download --quiet --only-binary=:all: --require-hashes --dest "$WHEELS" -r "$ROOT/requirements.lock"
 fi
 "$PY" -I "$ROOT/scripts/verify_wheels.py" "$WHEELS"
 
 # 3) Install offline from the verified wheels only
-"$PY" -m pip install --quiet --no-index --find-links "$WHEELS" --no-compile -r "$ROOT/requirements.lock"
+"$PY" -m pip install --quiet --no-index --find-links "$WHEELS" --require-hashes --no-compile -r "$ROOT/requirements.lock"
 
 # 4) Slim down (test suites, GUI toolkits), then precompile: the app sets PYTHONDONTWRITEBYTECODE=1 so nothing is
 #    ever written into the signed bundle at runtime

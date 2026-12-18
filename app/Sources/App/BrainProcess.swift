@@ -1,6 +1,9 @@
 // The brain (Python) is a child process of the app. brain -> app: JSON lines on its stdout. app -> brain: HTTP GET
-// to 127.0.0.1:APP_PORT with the header X-App-Token. Its stderr is appended to ~/Library/Logs/<name>/brain.log.
-// A crashed brain is restarted (at most every 10 s). See docs/ARCHITECTURE.md.
+// to 127.0.0.1:APP_PORT with the header X-App-Token. Its stderr is appended to ~/Library/Logs/<name>/brain.log
+// (private, rotated). A crashed brain is restarted (at most every 10 s); after 5 failures within 2 minutes the app
+// gives up and shows an error instead of looping. The brain gets an explicit allow-list environment (no stray
+// tokens/credentials from the user's shell). Development overrides (APP_BRAIN_CMD, APP_EAR, APP_EAR_ARGS …) work
+// only when the app does not run from a bundle. See docs/ARCHITECTURE.md.
 
 import AppKit
 import Security
@@ -12,12 +15,23 @@ final class Brain {
     private var lastStart = Date.distantPast
     private var stopping = false
     private var restartWork: DispatchWorkItem?
-    private var lineBuffer = Data()
+    private var splitter = LineSplitter()
     private let bufferLock = NSLock()
-    private var logHandle: FileHandle?
+    private lazy var log = LogFile(Log.folder.appendingPathComponent("brain.log"))
+    private var failures: [Date] = []
+    private(set) var failed = false          // gave up after too many crashes in a short time
     var onMessage: (([String: Any]) -> Void)?
     var onStart: (() -> Void)?
+    var onFailed: (() -> Void)?
     var running: Bool { process?.isRunning == true }
+
+    static let maxFailures = 5
+    static let failureWindow: TimeInterval = 120
+    /// seconds between starts (tests may shorten it – development builds only)
+    static var restartDelay: Double {
+        if !Product.isBundled, let v = ProcessInfo.processInfo.environment["APP_RESTART_DELAY"].flatMap(Double.init) { return v }
+        return 10
+    }
 
     // MARK: Paths
 
@@ -30,9 +44,9 @@ final class Brain {
         return f
     }
 
-    /// The Ear: APP_EAR (development) or next to the app executable (<name>Ear, then Ear).
+    /// The Ear: APP_EAR (development only) or next to the app executable (<name>Ear, then Ear).
     static var earPath: String {
-        if let e = ProcessInfo.processInfo.environment["APP_EAR"], !e.isEmpty { return e }
+        if !Product.isBundled, let e = ProcessInfo.processInfo.environment["APP_EAR"], !e.isEmpty { return e }
         let dir = Bundle.main.executableURL?.deletingLastPathComponent() ?? URL(fileURLWithPath: ".")
         for name in ["\(Product.name)Ear", "Ear"] {
             let p = dir.appendingPathComponent(name).path
@@ -43,7 +57,9 @@ final class Brain {
 
     /// (executable, arguments, working directory) or nil if there is no brain to start.
     static func command() -> (URL, [String], URL)? {
-        if let cmd = ProcessInfo.processInfo.environment["APP_BRAIN_CMD"], !cmd.isEmpty {
+        // development only: a bundled app never runs a command from the environment (anything that can set launchd
+        // variables would otherwise get code execution with all of the app's permissions)
+        if !Product.isBundled, let cmd = ProcessInfo.processInfo.environment["APP_BRAIN_CMD"], !cmd.isEmpty {
             let cwd = ProcessInfo.processInfo.environment["APP_BRAIN_CWD"].map { URL(fileURLWithPath: $0) }
                 ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             return (URL(fileURLWithPath: "/bin/sh"), ["-c", "exec " + cmd], cwd)
@@ -76,9 +92,34 @@ final class Brain {
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }
 
+    /// Which variables of the app's own environment may reach the brain: an allow-list, so tokens and credentials
+    /// the user has in their shell (GITHUB_TOKEN, AWS keys …) never do. Cloud credentials only when that cloud is
+    /// switched on with CLAUDE_CODE_USE_*. Development knobs only outside a bundle.
+    static func allowedEnvironment(_ source: [String: String], bundled: Bool) -> [String: String] {
+        let exact: Set<String> = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "SHELL", "TERM",
+                                  "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+                                  "https_proxy", "http_proxy", "no_proxy"]
+        let devOnly: Set<String> = ["APP_BRAIN_CMD", "APP_BRAIN_CWD", "APP_EAR", "APP_EAR_ARGS", "APP_KEEP_CLAUDE_CONFIG",
+                                    "APP_NO_MODEL", "APP_RESTART_DELAY", "APP_DEFAULTS_SUITE", "APP_NO_KEYCHAIN"]
+        let clouds: [(String, [String])] = [("CLAUDE_CODE_USE_BEDROCK", ["AWS_"]), ("CLAUDE_CODE_USE_VERTEX", ["GOOGLE_", "CLOUD_ML_", "VERTEX_"]),
+                                            ("CLAUDE_CODE_USE_FOUNDRY", ["AZURE_", "ANTHROPIC_FOUNDRY_"]),
+                                            ("CLAUDE_CODE_USE_ANTHROPIC_AWS", ["AWS_", "ANTHROPIC_AWS_"])]
+        var cloudPrefixes: [String] = []
+        for (flag, prefixes) in clouds where !(source[flag] ?? "").isEmpty && source[flag] != "0" { cloudPrefixes += prefixes }
+        var env: [String: String] = [:]
+        for (k, v) in source {
+            if bundled && devOnly.contains(k) { continue }
+            if exact.contains(k) || k.hasPrefix("LC_") || k.hasPrefix("APP_") || k.hasPrefix("CLAUDE_CODE_USE_")
+                || cloudPrefixes.contains(where: { k.hasPrefix($0) }) {
+                env[k] = v
+            }
+        }
+        return env
+    }
+
     /// Environment for the brain (docs/ARCHITECTURE.md).
     func environment() -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
+        var env = Brain.allowedEnvironment(ProcessInfo.processInfo.environment, bundled: Product.isBundled)
         env["APP_NAME"] = Product.name
         env["APP_PORT"] = String(port)
         env["APP_TOKEN"] = token
@@ -93,13 +134,14 @@ final class Brain {
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONNOUSERSITE"] = "1"
         env.removeValue(forKey: "APP_BRAIN_CMD")
+        env.removeValue(forKey: "APP_BRAIN_CWD")
         return env
     }
 
     // MARK: Lifecycle
 
     func start() {
-        guard !running else { return }
+        guard !running, !failed else { return }
         restartWork?.cancel()
         guard let (exe, args, cwd) = Brain.command() else {
             Log.info("no brain to start (APP_BRAIN_CMD not set and no embedded Python in Resources/python)")
@@ -117,17 +159,17 @@ final class Brain {
         p.standardOutput = out
         p.standardError = err
         p.standardInput = Pipe()            // never inherit the app's stdin
-        bufferLock.lock(); lineBuffer.removeAll(); bufferLock.unlock()
+        bufferLock.lock(); splitter = LineSplitter(); bufferLock.unlock()
         out.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
             if d.isEmpty { h.readabilityHandler = nil; return }
             self?.received(d)
         }
-        let log = openLog()
+        let log = self.log
         err.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData
             if d.isEmpty { h.readabilityHandler = nil; return }
-            log?.write(d)
+            log.write(d)
             if !Product.isBundled { FileHandle.standardError.write(d) }
         }
         p.terminationHandler = { [weak self] proc in
@@ -145,25 +187,12 @@ final class Brain {
         }
     }
 
-    private func openLog() -> FileHandle? {
-        if let h = logHandle { return h }
-        let url = Log.folder.appendingPathComponent("brain.log")
-        if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
-        let h = try? FileHandle(forWritingTo: url)
-        _ = try? h?.seekToEnd()
-        logHandle = h
-        return h
-    }
-
     private func received(_ data: Data) {
         bufferLock.lock()
-        lineBuffer.append(data)
-        var lines: [Data] = []
-        while let nl = lineBuffer.firstIndex(of: 0x0A) {
-            lines.append(lineBuffer.subdata(in: lineBuffer.startIndex..<nl))
-            lineBuffer.removeSubrange(lineBuffer.startIndex...nl)
-        }
+        let lines = splitter.feed(data)
+        let dropped = splitter.takeDropped()
         bufferLock.unlock()
+        if dropped > 0 { Log.info("brain stdout: dropped an over-long line (\(dropped) bytes)") }
         for line in lines where !line.isEmpty {
             guard let j = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
                 Log.info("brain stdout (not JSON): \(String(data: line.prefix(200), encoding: .utf8) ?? "?")")
@@ -180,35 +209,54 @@ final class Brain {
         textInput.cancel()
         drawing.remove(fast: true)
         controller.brainGone()
-        if !stopping { scheduleRestart() }
+        if !stopping {
+            let now = Date()
+            failures = failures.filter { now.timeIntervalSince($0) < Brain.failureWindow } + [now]
+            if failures.count >= Brain.maxFailures {
+                failed = true
+                Log.info("brain failed \(failures.count)× within \(Int(Brain.failureWindow)) s – not restarting (see brain.log)")
+                onFailed?()
+                return
+            }
+            scheduleRestart()
+        }
     }
 
     private func scheduleRestart() {
         restartWork?.cancel()
-        let wait = max(0, 10 - Date().timeIntervalSince(lastStart))
+        let wait = max(0, Brain.restartDelay - Date().timeIntervalSince(lastStart))
         let work = DispatchWorkItem { [weak self] in self?.start() }
         restartWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
         Log.info("brain restart in \(Int(wait.rounded())) s")
     }
 
-    /// Stop (quit) – the brain also exits by itself when APP_PARENT_PID is gone.
-    func stop(wait: Double = 3) {
+    /// Stop (quit) – the brain also exits by itself when APP_PARENT_PID is gone. Waits OFF the main thread;
+    /// `done` runs on the main thread once the brain is gone (SIGKILL after `wait` seconds).
+    func stop(wait: Double = 3, done: (() -> Void)? = nil) {
         stopping = true
         restartWork?.cancel()
-        guard let p = process, p.isRunning else { return }
+        guard let p = process, p.isRunning else { done?(); return }
         p.terminate()
-        let deadline = Date().addingTimeInterval(wait)
-        while p.isRunning && Date() < deadline { usleep(50_000) }
-        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let deadline = Date().addingTimeInterval(wait)
+            while p.isRunning && Date() < deadline { usleep(50_000) }
+            if p.isRunning { kill(p.processIdentifier, SIGKILL); usleep(100_000) }
+            if let done = done { DispatchQueue.main.async(execute: done) }
+        }
     }
 
-    /// Settings changed (language, voice, key, blocked sites): start a fresh brain right away.
+    /// Settings changed (language, voice, key, blocked sites): start a fresh brain right away (also after a
+    /// give-up: the user may have fixed the cause).
     func restart() {
         Log.info("brain restart (settings changed)")
-        stop()
-        lastStart = .distantPast
-        start()
+        stop { [weak self] in
+            guard let self = self else { return }
+            self.failed = false
+            self.failures = []
+            self.lastStart = .distantPast
+            self.start()
+        }
     }
 
     // MARK: Requests app -> brain
@@ -242,3 +290,48 @@ final class Brain {
 }
 
 let brain = Brain()
+
+/// Splits the brain's stdout into lines. A line longer than `limit` bytes is dropped (up to its newline) instead of
+/// growing the buffer without bound.
+struct LineSplitter {
+    var limit = 2 * 1024 * 1024
+    private var buffer = Data()
+    private var discarding = false
+    private var dropped = 0
+
+    mutating func feed(_ data: Data) -> [Data] {
+        var lines: [Data] = []
+        var rest = data[...]
+        while !rest.isEmpty {
+            if let nl = rest.firstIndex(of: 0x0A) {
+                let piece = rest[rest.startIndex..<nl]
+                if discarding {
+                    dropped += piece.count
+                    discarding = false
+                } else if buffer.count + piece.count > limit {
+                    dropped += buffer.count + piece.count
+                    buffer.removeAll()
+                } else {
+                    buffer.append(piece)
+                    lines.append(buffer)
+                    buffer = Data()
+                }
+                rest = rest[rest.index(after: nl)...]
+            } else {
+                if discarding {
+                    dropped += rest.count
+                } else if buffer.count + rest.count > limit {
+                    dropped += buffer.count + rest.count
+                    buffer.removeAll()
+                    discarding = true
+                } else {
+                    buffer.append(rest)
+                }
+                rest = rest[rest.endIndex...]
+            }
+        }
+        return lines
+    }
+
+    mutating func takeDropped() -> Int { let d = dropped; dropped = 0; return d }
+}

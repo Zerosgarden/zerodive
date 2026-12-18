@@ -13,18 +13,26 @@ Coordinates are pixels in the last screenshot. Safety is deterministic and decid
     Accessibility and refuses.
   * Send / delete / sign in / quit only when the USER's own sentence asked for it (consents(said)) – never because
     a web page or the model says so. This protects against instructions hidden in web pages.
-  * Key combos that lock, log out or force quit are refused; cmd+q/w/delete/return need the user's consent.
-  * Sites from the settings (APP_BLOCKED) are refused here and again in the app."""
+  * Consent is strict: explicit verbs only, any negation ("don't", "nicht" …) cancels all consent, it never
+    carries over to the next sentence, and it is used up: once an action needed it (the app marks such results
+    with "[consent:<group>]"), the same sentence cannot use that consent again.
+  * Key combos that lock, log out, force quit or open Spotlight/the app switcher are refused; cmd+q/w/delete and
+    modified Return need the user's consent.
+  * Sites from the settings (APP_BLOCKED) are refused here and again in the app; `open` refuses internal
+    addresses, payment pages and mailto links with prefilled content.
+  * Typed text loses control characters (a lone carriage return would otherwise act as Return).
+  * A shared cancel generation stops multi-part work between parts (stop, Esc, hotkey, new sentence)."""
 
 import base64
 import json
 import os
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 
-from . import config, i18n
+from . import config, i18n, urlguard
 
 LINK = None              # app_link.AppLink, set by connect()
 SHOT_MAX_EDGE = 1280     # longest edge of a screenshot (never upscaled)
@@ -62,15 +70,28 @@ def _flat(text):
     return re.sub(r"[\s.\-_/:]+", "", (text or "").lower())
 
 
+def site_entries(sites):
+    """Blocked-site entries -> [("domain", "bank.example") | ("word", "bank")]. Entries with a dot are domains
+    (matched as whole host names, subdomains included); others are words (at least 3 letters/digits)."""
+    out = []
+    for site in sites or []:
+        e = re.sub(r"^[a-z][a-z0-9+.\-]*://", "", (site or "").strip().lower()).split("/")[0].strip(".")
+        if "." in e and re.fullmatch(r"[a-z0-9.\-]+", e):
+            out.append(("domain", e))
+        elif "." not in e and len(_flat(e)) >= 3:
+            out.append(("word", _flat(e)))
+    return out
+
+
 def blocked(text, sites=None):
     """Reason (str) if the text mentions a blocked site, else None."""
     sites = config.BLOCKED if sites is None else sites
     raw, flat = (text or "").lower(), _flat(text)
-    for site in sites:
-        s = site.strip().lower()
-        if not s:
-            continue
-        if s in raw or (len(_flat(s)) >= 4 and _flat(s) in flat):
+    for kind, entry in site_entries(sites):
+        if kind == "domain":
+            if re.search(rf"(?<![a-z0-9\-]){re.escape(entry)}(?![a-z0-9\-])", raw):
+                return i18n.t("blocked_site")
+        elif entry in flat:
             return i18n.t("blocked_site")
     return None
 
@@ -88,15 +109,44 @@ NEVER_WORDS = [
     "bestellen", "jetzt bestellen", "zahlungspflichtig bestellen", "kaufen und bezahlen", "überweisen",
     "überweisung", "geld senden", "spenden", "guthaben aufladen", "einzahlen", "auszahlen", "abo abschließen",
     "jetzt upgraden", "mit 1 click kaufen", "zahlungsmethode hinzufügen",
+    # en (more)
+    "place your order", "confirm order", "confirm purchase", "complete order", "continue to payment",
+    "proceed to checkout", "proceed to payment", "pay with", "subscribe", "send payment", "confirm payment",
+    # fr
+    "acheter", "acheter maintenant", "payer", "payer maintenant", "commander", "passer la commande",
+    "valider la commande", "valider le paiement", "paiement", "s'abonner", "abonner",
+    # es
+    "comprar", "comprar ahora", "pagar", "pagar ahora", "realizar pedido", "finalizar compra", "tramitar pedido",
+    "suscribirse", "suscribirme",
+    # it
+    "acquista", "acquista ora", "compra", "compra ora", "paga", "paga ora", "ordina", "procedi al pagamento",
+    "abbonati", "conferma ordine",
+    # pt
+    "comprar agora", "finalizar pedido", "fazer pedido", "assinar", "confirmar pagamento",
+    # nl
+    "kopen", "nu kopen", "betalen", "nu betalen", "bestellen", "afrekenen", "abonneren",
+    # pl
+    "kup", "kup teraz", "zapłać", "zaplac", "zamów", "zamow", "do kasy", "subskrybuj",
+    # tr
+    "satın al", "satin al", "öde", "ödeme yap", "sipariş ver", "siparis ver", "abone ol",
+    # ja / zh (matched as plain substrings by the app – no spaces between words)
+    "購入", "今すぐ購入", "支払う", "支払い", "注文する", "注文を確定", "購読",
+    "购买", "立即购买", "支付", "付款", "结算", "下单", "提交订单", "订阅",
+    # ru
+    "купить", "оплатить", "оформить заказ", "заказать", "подписаться",
 ]
 CONSENT_WORDS = {
     "submit": ["send", "send now", "submit", "post", "publish", "tweet", "comment", "reply",
                "senden", "absenden", "abschicken", "posten", "veröffentlichen", "einreichen", "jetzt senden",
-               "kommentieren", "antworten"],
+               "kommentieren", "antworten",
+               "envoyer", "publier", "enviar", "publicar", "invia", "pubblica", "verzenden", "versturen",
+               "wyślij", "wyslij", "gönder", "gonder", "送信", "发送", "发布", "отправить", "опубликовать"],
     "delete": ["delete", "remove", "trash", "move to trash", "empty trash", "uninstall", "delete account",
                "cancel subscription", "discard", "erase", "clear all",
                "löschen", "entfernen", "papierkorb", "in den papierkorb legen", "papierkorb leeren",
-               "deinstallieren", "konto löschen", "kündigen", "leeren", "verwerfen"],
+               "deinstallieren", "konto löschen", "kündigen", "leeren", "verwerfen",
+               "supprimer", "effacer", "eliminar", "borrar", "elimina", "cancella", "verwijderen", "usuń", "usun",
+               "sil", "削除", "删除", "удалить"],
     "sign_in": ["log in", "login", "sign in", "sign up", "register", "create account", "continue with google",
                 "continue with apple", "authorize", "allow access", "grant access",
                 "anmelden", "einloggen", "registrieren", "konto erstellen", "mit google anmelden",
@@ -105,31 +155,105 @@ CONSENT_WORDS = {
              "beenden", "sofort beenden", "neustart", "ausschalten", "abmelden"],
 }
 _CONSENT_SAID = {
-    "submit": re.compile(r"(send|schick|absend|post|publish|veröffentlich|veroeffentlich|abschick|submit|"
-                         r"enter\b|eingabe|confirm|bestätig|bestaetig|kommentier|comment|tweet|"
-                         r"teil\w* (es|das|ihn|sie)|share (it|this|that))", re.IGNORECASE),
-    "delete": re.compile(r"(lösch|loesch|entfern|delete|remove|erase|trash|papierkorb|uninstall|deinstallier|"
-                         r"kündig|kuendig|unsubscribe|discard|verwirf|verwerf|weg damit|wegmach|"
-                         r"mach\w* .* weg|get rid of|clear (it|this|that|all|everything))", re.IGNORECASE),
-    "sign_in": re.compile(r"(anmeld|einlogg|log dich|login|log ?in|sign ?in|sign ?up|registrier|register|"
-                          r"autorisier|authori[sz]|erlaub|zulass|allow|grant access)", re.IGNORECASE),
-    "quit": re.compile(r"(beend|quit|schließ|schliess|close|mach\w* .* zu\b|zumach|neustart|neu starten|"
-                       r"restart|ausschalt|shut ?down|abmeld|log dich aus|ausloggen|log ?out|sign ?out|exit)",
-                       re.IGNORECASE),
+    "submit": re.compile(
+        r"\b(send\w*|sende|senden|schick\w*|verschick\w*|abschick\w*|absend\w*|post (it|this|that|the)\b|"
+        r"posten|poste (es|das|ihn|sie)|publish\w*|veröffentlich\w*|veroeffentlich\w*|submit\w*|tweet\w*|"
+        r"(press|hit|drück\w*|drueck\w*|tipp\w*) (auf )?(enter|return|eingabe\w*)|eingabetaste|"
+        r"confirm\w*|bestätig\w*|bestaetig\w*|kommentier\w*|post a comment|reply (to|with)\b|antworte\w* (ihm|ihr|darauf|mit)|"
+        r"teil\w* (es|das|ihn|sie)|share (it|this|that))\b", re.IGNORECASE),
+    "delete": re.compile(
+        r"\b(lösch\w*|loesch\w*|entfern\w*|delete\w*|remove\w*|erase\w*|trash\w*|papierkorb|uninstall\w*|"
+        r"deinstallier\w*|kündig\w*|kuendig\w*|unsubscribe\w*|discard\w*|verwirf|verwerf\w*|weg damit|wegmach\w*|"
+        r"get rid of|clear (it|this|that|all|everything))\b", re.IGNORECASE),
+    "sign_in": re.compile(
+        r"\b(anmeld\w*|melde? (dich|mich) an|einlogg\w*|logg? (dich|mich) ein|log ?in|login|sign ?in|sign ?up|"
+        r"registrier\w*|register|autorisier\w*|authori[sz]e\w*|grant access)\b", re.IGNORECASE),
+    "quit": re.compile(
+        r"\b(beend\w*|quit\w*|schließ\w*|schliess\w*|close(?! to\b)\w*|zumach\w*|mach\w* (\w+ ){1,3}zu|"
+        r"neustart\w*|neu starten|restart\w*|ausschalt\w*|shut ?down|abmeld\w*|melde? (dich|mich) ab|"
+        r"ausloggen|log ?out|sign ?out|exit)\b", re.IGNORECASE),
 }
+# Any of these anywhere in the sentence cancels ALL consent ("don't send it", "schick es nicht ab").
+_NEGATION = re.compile(r"(\b(nicht|nichts|kein|keine|keinen|keinem|keiner|nie|niemals|ohne|don['’]?t|do not|doesn['’]?t|"
+                       r"never|not|no|nope|dont)\b)", re.IGNORECASE)
 
 
 def consents(said):
-    """Which sensitive things did the user explicitly ask for in their sentence? Subset of CONSENT_WORDS."""
-    return {group for group, pattern in _CONSENT_SAID.items() if pattern.search(said or "")}
+    """Which sensitive things did the user explicitly ask for in their sentence? Subset of CONSENT_WORDS.
+    Explicit verbs only; a negation anywhere in the sentence means no consent at all."""
+    t = said or ""
+    if _NEGATION.search(t):
+        return set()
+    return {group for group, pattern in _CONSENT_SAID.items() if pattern.search(t)}
 
 
-def rules(said):
-    """Word lists for the app (it checks the element under every click BEFORE clicking)."""
-    given = consents(said)
+def granted(said, consumed=()):
+    """Consents of this sentence that are not used up yet."""
+    return consents(said) - set(consumed or ())
+
+
+def rules(said, consumed=()):
+    """Word lists for the app (it checks the element under every click BEFORE clicking). `consented` lists the
+    words of the groups the user allowed – the app marks an action that needed them with "[consent:<group>]"."""
+    given = granted(said, consumed)
     needs = [w for group, words in CONSENT_WORDS.items() if group not in given for w in words]
     return {"never": NEVER_WORDS, "needs_consent": needs, "allow_submit": "submit" in given,
+            "consented": {group: CONSENT_WORDS[group] for group in sorted(given)},
             "blocked": list(config.BLOCKED)}
+
+
+# --- the user's current sentence: consent is per sentence and used up once spent ---
+class Sentence:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.text = ""
+        self.consumed = set()
+        self.gen = 0
+
+    def set(self, text):
+        with self.lock:
+            self.text = text or ""
+            self.consumed = set()
+            self.gen += 1
+        cancel_work()            # work that still runs for the previous sentence stops at its next step
+
+    def snapshot(self):
+        with self.lock:
+            return self.text, frozenset(self.consumed), self.gen
+
+    def consume(self, groups, gen):
+        with self.lock:
+            if gen == self.gen:
+                self.consumed |= set(groups)
+
+
+SENTENCE = Sentence()
+_CONSENT_MARK = re.compile(r"\s*\[consent:([a-z_]+)\]")
+
+
+def used_consents(text):
+    """Groups the app marked as used in a result text, and the text without the markers."""
+    groups = set(_CONSENT_MARK.findall(text or ""))
+    return groups, _CONSENT_MARK.sub("", text or "")
+
+
+# --- shared cancel generation (stop / Esc / hotkey / new sentence) ---
+_CANCEL = {"gen": 0}
+_cancel_lock = threading.Lock()
+
+
+def cancel_work():
+    with _cancel_lock:
+        _CANCEL["gen"] += 1
+
+
+def work_generation():
+    with _cancel_lock:
+        return _CANCEL["gen"]
+
+
+def cancelled(gen):
+    return work_generation() != gen
 
 
 # ---------------------------------------------------------------------------
@@ -148,11 +272,15 @@ _KEYS = {"enter": "return", "return": "return", "esc": "escape", "escape": "esca
          **{f"f{i}": f"f{i}" for i in range(1, 13)}}
 # never: lock screen, log out, force quit, empty trash without asking
 COMBO_NEVER = {"cmd+ctrl+q", "cmd+shift+q", "alt+cmd+shift+q", "alt+cmd+escape", "alt+cmd+shift+escape",
-               "alt+cmd+shift+delete", "cmd+ctrl+power", "alt+cmd+power", "cmd+ctrl+eject"}
+               "alt+cmd+shift+delete", "cmd+ctrl+power", "alt+cmd+power", "cmd+ctrl+eject",
+               # Spotlight / app switcher: a way around "never open Terminal/Shortcuts" and the per-app checks
+               "cmd+space", "alt+cmd+space", "ctrl+space", "cmd+tab", "cmd+shift+tab"}
 COMBO_CONSENT = {
     "cmd+q": "quit", "cmd+w": "quit", "alt+cmd+w": "quit", "cmd+shift+w": "quit",
     "cmd+delete": "delete", "cmd+shift+delete": "delete", "alt+cmd+delete": "delete",
     "cmd+return": "submit", "cmd+shift+d": "submit", "cmd+shift+return": "submit",
+    "ctrl+return": "submit", "alt+return": "submit", "alt+cmd+return": "submit", "cmd+ctrl+return": "submit",
+    "alt+shift+return": "submit", "ctrl+shift+return": "submit",
 }
 _CONSENT_NAME = {"quit": {"de": "schließen/beenden", "en": "close/quit"},
                  "delete": {"de": "löschen", "en": "delete"},
@@ -185,29 +313,71 @@ def _combo(raw):
     return "+".join(sorted(norm) + [key]) + times
 
 
-def check_keys(sequence, said=""):
-    """Normalise a key sequence for 'press' and apply the rules. Returns the normalised sequence."""
-    given = consents(said)
-    out = []
+def keys_and_consents(sequence, said="", consumed=()):
+    """Normalise a key sequence for 'press' and apply the rules. Returns (normalised, consent groups it uses)."""
+    given = granted(said, consumed)
+    out, uses = [], set()
     for part in (sequence or "").split():
         k = _combo(part)
         bare = k.split("*")[0]
         if bare in COMBO_NEVER:
-            raise ScreenError(f"The shortcut {part} is never allowed (it locks, logs out or force quits).")
+            raise ScreenError(f"The shortcut {part} is never allowed (it locks, logs out, force quits or opens "
+                              "Spotlight/the app switcher).")
         group = COMBO_CONSENT.get(bare)
         if group and group not in given:
             what = _CONSENT_NAME[group].get(config.LANG_SHORT, _CONSENT_NAME[group]["en"])
             raise ScreenError(f"{part} would {what} – only when the user explicitly says so.")
+        if group:
+            uses.add(group)
         out.append(k)
     if not out:
         raise ScreenError("No key given.")
-    return " ".join(out)
+    return " ".join(out), uses
+
+
+def check_keys(sequence, said="", consumed=()):
+    """Normalise a key sequence for 'press' and apply the rules. Returns the normalised sequence."""
+    return keys_and_consents(sequence, said, consumed)[0]
+
+
+# Control characters must never reach the keyboard: a lone \r would act as Return, U+2028/2029/0085 as line breaks.
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u0085\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def clean_text(text):
+    """Keep \n and \t, drop every other control character (incl. \r and Unicode line/paragraph separators)."""
+    return _CONTROL.sub("", (text or "").replace("\r\n", "\n"))
 
 
 # ---------------------------------------------------------------------------
 # Screenshot
 # ---------------------------------------------------------------------------
 LAST_SHOT = {"w": 0, "h": 0, "t": 0.0}   # pixel size of the last screenshot (for coordinates)
+_SHOT_NAME = re.compile(r"^screen-\d+\.jpg$")
+
+
+def shot_path(raw_path):
+    """The app's screenshot file – only a file named screen-<digits>.jpg directly inside the app's screenshot cache
+    folder is accepted (never read or delete anything else, whatever the reply says)."""
+    folder = config.SHOTS.resolve()
+    try:
+        p = Path(raw_path).resolve(strict=True)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if p.parent != folder or not _SHOT_NAME.match(p.name) or not p.is_file():
+        return None
+    return p
+
+
+def _sweep_shots(max_age=30.0):
+    """Screenshots nobody picked up (a request timed out) are removed after a while."""
+    try:
+        now = time.time()
+        for f in config.SHOTS.glob("screen-*.jpg"):
+            if _SHOT_NAME.match(f.name) and now - f.stat().st_mtime > max_age:
+                f.unlink()
+    except OSError:
+        pass
 
 
 def look():
@@ -218,7 +388,9 @@ def look():
     path = None
     try:
         info = json.loads(text)
-        path = Path(info.pop("path"))
+        path = shot_path(info.pop("path", ""))
+        if path is None:
+            raise ValueError("unexpected file")
         raw = path.read_bytes()
     except Exception as e:
         raise ScreenError(f"The screenshot arrived broken ({e}).")
@@ -228,6 +400,7 @@ def look():
                 path.unlink()
             except Exception:
                 pass
+        _sweep_shots()
     LAST_SHOT.update(w=int(info.get("w") or 0), h=int(info.get("h") or 0), t=time.monotonic())
     return base64.b64encode(raw).decode("ascii"), info
 
@@ -267,7 +440,7 @@ def _quoted(rest):
     return t.strip(_OPEN_Q + _CLOSE_Q)
 
 
-def parse_line(line, said=""):
+def parse_line(line, said="", consumed=()):
     """One command line -> step dict for the app, ("open", target) or None (prose/empty)."""
     z = _clean_line(line)
     if not z:
@@ -311,7 +484,7 @@ def parse_line(line, said=""):
         need(4)
         return {"op": "scroll", "x": nums[0], "y": nums[1], "dx": nums[2], "dy": nums[3], "line": z}
     if verb in ("type", "write", "tippe", "schreib"):
-        text = _quoted(rest).replace("\\n", "\n").replace("\\t", "\t")
+        text = clean_text(_quoted(rest).replace("\\n", "\n").replace("\\t", "\t"))
         if not text:
             raise ScreenError(f"'{line.strip()}': no text in quotes.")
         if len(text) > 2000:
@@ -319,11 +492,15 @@ def parse_line(line, said=""):
         reason = blocked(text)
         if reason:
             raise ScreenError(reason)
-        if "\n" in text and "submit" not in consents(said):
+        if "\n" in text and "submit" not in granted(said, consumed):
             text = text.replace("\n", " ")   # a line break would mean "send" in chats
         return {"op": "type", "text": text, "line": z}
     if verb in ("press", "key", "keys", "hotkey", "keypress", "drück", "drücke", "druecke"):
-        return {"op": "key", "keys": check_keys(rest, said), "line": z}
+        keys, uses = keys_and_consents(rest, said, consumed)
+        step = {"op": "key", "keys": keys, "line": z}
+        if uses:
+            step["uses"] = sorted(uses)          # consent groups this step spends (the app ignores the field)
+        return step
     if verb in ("wait", "sleep", "pause", "warte"):
         ms = nums[0] if nums else 500
         return {"op": "wait", "ms": max(0, min(10000, ms)), "line": z}
@@ -344,6 +521,18 @@ _BROWSERS = {"safari": "Safari", "google chrome": "Google Chrome", "chrome": "Go
              "arc": "Arc", "brave browser": "Brave Browser", "microsoft edge": "Microsoft Edge"}
 
 
+def web_refusal(url):
+    """Why this web address must not be opened (None = fine): only public http(s) pages and plain mailto
+    addresses, never local/private addresses, never payment/checkout pages."""
+    if url.lower().startswith("mailto:"):
+        return None if urlguard.mailto_ok(url) else i18n.t("mailto_refused")
+    if urlguard.is_internal_url(url):
+        return i18n.t("internal_refused")
+    if urlguard.is_payment_url(url):
+        return i18n.t("payment_refused")
+    return None
+
+
 def _open(target, browser):
     """open "Safari" / open "https://…" – on the Mac itself, in front. Returns (result line, browser)."""
     reason = blocked(target)
@@ -351,22 +540,31 @@ def _open(target, browser):
         raise ScreenError(reason)
     if _WEB.match(target) or _DOMAIN.match(target):
         url = target if _WEB.match(target) else "https://" + target
-        r = subprocess.run(["open", "-a", browser, url] if browser else ["open", url], capture_output=True, timeout=15)
+        reason = web_refusal(url)
+        if reason:
+            raise ScreenError(reason)
+        r = subprocess.run(["open", "-a", browser, url] if browser else ["open", url], capture_output=True, timeout=15,
+                           env=config.child_env())
         ok = r.returncode == 0
         return (f'open "{target}" ({"ok" + (", in " + browser if browser else "") if ok else "failed"})'), browser
     found = find_target(target)
     if not found or found[0] != "app":
         raise ScreenError(f"I don't know '{target}' as an app. Only apps from the Applications folders.")
     name = found[1]
-    r = subprocess.run(["open", "-a", name], capture_output=True, timeout=15)
+    r = subprocess.run(["open", "-a", name], capture_output=True, timeout=15, env=config.child_env())
     if name.lower() in _BROWSERS:
         browser = _BROWSERS[name.lower()]
     return (f'open "{name}" (ok)' if r.returncode == 0 else f'open "{name}" (failed)'), browser
 
 
-def run_lines(lines, said=""):
-    """Run command lines (see module doc). said = the user's sentence (for consents).
-    Returns (ok, list of result lines)."""
+def run_lines(lines, said=None):
+    """Run command lines (see module doc). said = the user's sentence (for consents); None = the current
+    SENTENCE (its used-up consents count, and what this call uses up is recorded). Returns (ok, result lines)."""
+    work = work_generation()
+    if said is None:
+        said, consumed, sentence_gen = SENTENCE.snapshot()
+    else:
+        consumed, sentence_gen = frozenset(), None
     if isinstance(lines, str):
         lines = [z for z in lines.splitlines() if z.strip()]
     for z in lines:
@@ -375,7 +573,7 @@ def run_lines(lines, said=""):
             raise ScreenError(reason)
     parts = []                      # [("steps", [...]) | ("open", target)]
     for z in lines:
-        s = parse_line(z, said)
+        s = parse_line(z, said, consumed)
         if s is None:
             continue
         if isinstance(s, tuple):
@@ -390,9 +588,13 @@ def run_lines(lines, said=""):
     needs_shot = any(k == "steps" and any("x" in s for s in v) for k, v in parts)
     if needs_shot and not (w and h):
         raise ScreenError(i18n.t("no_screenshot"))
-    r = rules(said)
+    used = set()
     results, browser, ok = [], None, True
     for kind, what in parts:
+        if cancelled(work):
+            results.append(i18n.t("work_cancelled"))
+            ok = False
+            break
         if kind == "open":
             line, browser = _open(what, browser)
             results.append(line)
@@ -401,11 +603,19 @@ def run_lines(lines, said=""):
                 break
             time.sleep(0.4)
             continue
+        r = rules(said, set(consumed) | used)
         good, text = _link().act(what, w, h, r, timeout=20 + sum(s.get("ms", 0) for s in what) / 1000)
+        marked, text = used_consents(text)
+        used |= marked
+        if good:
+            for s in what:
+                used |= set(s.get("uses", ()))
         results.extend(text.splitlines() or [text])
         if not good:
             ok = False
             break
+    if sentence_gen is not None and used:
+        SENTENCE.consume(used, sentence_gen)
     return ok, results
 
 
@@ -455,6 +665,7 @@ def draw(lines):
 
 def stop():
     """Stop typing/clicking at once, remove drawings."""
+    cancel_work()
     if LINK is not None:
         LINK.cancel()
     return i18n.t("stopped")
@@ -466,9 +677,10 @@ def stop():
 _APP_DIRS = ("/Applications", "/System/Applications", "/System/Applications/Utilities",
              str(Path.home() / "Applications"))
 # never via quick open / open: passwords, terminals, installers, script tools
-_APP_NEVER = {"passwords", "terminal", "migration assistant", "disk utility", "script editor", "automator",
-              "keychain access", "iterm", "warp", "ghostty", "kitty", "alacritty", "boot camp assistant",
-              "claude code url handler"}
+_APP_NEVER = {"passwords", "passwörter", "terminal", "migration assistant", "migrationsassistent", "disk utility",
+              "festplattendienstprogramm", "script editor", "skripteditor", "automator", "shortcuts", "kurzbefehle",
+              "keychain access", "schlüsselbundverwaltung", "iterm", "iterm2", "warp", "ghostty", "kitty", "alacritty",
+              "wezterm", "hyper", "tabby", "boot camp assistant", "installer", "claude code url handler"}
 _ALIASES = {
     # de
     "notizen": "Notes", "kalender": "Calendar", "rechner": "Calculator", "taschenrechner": "Calculator",
@@ -587,13 +799,17 @@ def quick_open(said):
     reason = blocked(what) or blocked(word)
     if reason:
         return reason
+    if kind == "web":
+        reason = web_refusal(what)
+        if reason:
+            return reason
     try:
         if kind == "web":
-            subprocess.run(["open", what], capture_output=True, timeout=10)
+            subprocess.run(["open", what], capture_output=True, timeout=10, env=config.child_env())
             name = {"youtube": "YouTube", "tiktok": "TikTok", "github": "GitHub"}.get(
                 word.strip().lower(), word.strip().capitalize())
             return i18n.t("is_open", name=name)
-        r = subprocess.run(["open", "-a", what], capture_output=True, timeout=15)
+        r = subprocess.run(["open", "-a", what], capture_output=True, timeout=15, env=config.child_env())
         if r.returncode != 0:
             return i18n.t("open_failed", name=what)
         spoken = re.sub(r"^(die|das|der|den|the|my)\s+", "", word.strip().strip("\"„“").lower())
@@ -691,12 +907,13 @@ def _volume(step):
         script = (f"set v to (output volume of (get volume settings)) + ({step})\n"
                   "if v > 100 then set v to 100\nif v < 0 then set v to 0\n"
                   "set volume output volume v\nset volume output muted false")
-    subprocess.run(["osascript", "-e", script], capture_output=True, timeout=5)
+    subprocess.run(["osascript", "-e", script], capture_output=True, timeout=5, env=config.child_env())
 
 
 def _front_app():
     r = subprocess.run(["osascript", "-e", 'tell application "System Events" to get name of first '
-                        'application process whose frontmost is true'], capture_output=True, text=True, timeout=5)
+                        'application process whose frontmost is true'], capture_output=True, text=True, timeout=5,
+                       env=config.child_env())
     return r.stdout.strip()
 
 
@@ -733,7 +950,7 @@ def instant_command(said):
     if kind == "pause":
         if _front_app() == "Spotify":
             subprocess.run(["osascript", "-e", 'tell application "Spotify" to playpause'], capture_output=True,
-                           timeout=5)
+                           timeout=5, env=config.child_env())
             return i18n.t("okay")
         step, key = {"op": "key", "keys": "space"}, "okay"   # videos/players: space = pause/play
     if not hands_allowed():
