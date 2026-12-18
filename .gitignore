@@ -1,0 +1,12 @@
+ARBEITSPLAN.md
+build/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+*.dmg
+*.log
+.env
+.build/
+.swiftpm/

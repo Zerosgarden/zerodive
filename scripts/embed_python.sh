@@ -1,0 +1,51 @@
+#!/bin/zsh
+# Embeds a self-contained Python runtime + the brain's dependencies into an app bundle.
+#
+#   scripts/embed_python.sh build/<APP_NAME>.app
+#
+# Python comes from python-build-standalone (official Astral builds), pinned by version AND SHA-256.
+# Python packages are pinned in requirements.lock; wheels are downloaded once into build/wheels and every
+# wheel's SHA-256 is checked against PyPI's published digest before anything is installed.
+set -euo pipefail
+
+APP="${1:?usage: embed_python.sh path/to/App.app}"
+ROOT="${0:A:h:h}"
+PY_TAG="20261215"
+PY_FILE="cpython-3.13.18+${PY_TAG}-aarch64-apple-darwin-install_only.tar.gz"
+PY_SHA256="181427362c2020b901e316118aecf7f1c8960a5cba34981c597e2dde35b01793"
+CACHE="${ROOT}/build/cache"
+WHEELS="${ROOT}/build/wheels"
+DEST="${APP}/Contents/Resources/python"
+
+mkdir -p "$CACHE" "$WHEELS"
+
+# 1) Python runtime (download once, verify every time)
+if [[ ! -f "$CACHE/$PY_FILE" ]]; then
+  echo "• downloading $PY_FILE"
+  curl -fL --proto '=https' --tlsv1.2 -o "$CACHE/$PY_FILE.part" \
+    "https://github.com/astral-sh/python-build-standalone/releases/download/${PY_TAG}/${PY_FILE//+/%2B}"
+  mv "$CACHE/$PY_FILE.part" "$CACHE/$PY_FILE"
+fi
+echo "$PY_SHA256  $CACHE/$PY_FILE" | shasum -a 256 -c - >/dev/null || { echo "✗ Python checksum mismatch"; exit 1; }
+rm -rf "$DEST"
+mkdir -p "$DEST"
+tar -xzf "$CACHE/$PY_FILE" -C "$DEST" --strip-components 1
+PY="$DEST/bin/python3"
+echo "• python: $("$PY" --version)"
+
+# 2) Wheels (download once), then verify against PyPI digests
+if [[ -z "$(ls -A "$WHEELS" 2>/dev/null)" ]]; then
+  echo "• downloading wheels"
+  "$PY" -m pip download --quiet --only-binary=:all: --dest "$WHEELS" -r "$ROOT/requirements.lock"
+fi
+"$PY" -I "$ROOT/scripts/verify_wheels.py" "$WHEELS"
+
+# 3) Install offline from the verified wheels only
+"$PY" -m pip install --quiet --no-index --find-links "$WHEELS" --no-compile -r "$ROOT/requirements.lock"
+
+# 4) Slim down (test suites, GUI toolkits), then precompile: the app sets PYTHONDONTWRITEBYTECODE=1 so nothing is
+#    ever written into the signed bundle at runtime
+find "$DEST" -type d \( -name "test" -o -name "tests" -o -name "idle_test" \) -prune -exec rm -rf {} + 2>/dev/null || true
+rm -rf "$DEST/lib/python3.13/ensurepip" "$DEST/lib/python3.13/tkinter" "$DEST/lib/python3.13/idlelib"
+"$PY" -m compileall -q -j 0 "$DEST/lib" >/dev/null 2>&1 || true
+echo "✓ embedded Python ready: $(du -sh "$DEST" | cut -f1)"

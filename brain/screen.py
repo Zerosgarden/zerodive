@@ -1,0 +1,778 @@
+"""The hands: everything the assistant does on the Mac screen, through the native app (docs/ARCHITECTURE.md).
+
+  look()                 -> screenshot (JPEG base64) + info (front app, window, mouse)
+  run_lines(lines, said) -> click X Y | double X Y | rightclick X Y | move X Y | drag X1 Y1 X2 Y2 |
+                            scroll X Y DX DY | scroll down|up [N] | type "text" | press cmd+t | wait 500 | open "Safari"
+  draw(lines)            -> point X Y "label" | circle X Y R | arrow X1 Y1 X2 Y2 | box X Y W H | clear
+  stop()                 -> cancel everything now, remove drawings
+  instant_command(said)  -> "scroll down", "next tab", "louder" … without the model (German + English)
+  quick_open(said)       -> "open Safari" / "öffne YouTube" without the model
+
+Coordinates are pixels in the last screenshot. Safety is deterministic and decided BEFORE the app acts:
+  * Buy/pay buttons are never pressed (NEVER_WORDS) – the app reads the element under the click via
+    Accessibility and refuses.
+  * Send / delete / sign in / quit only when the USER's own sentence asked for it (consents(said)) – never because
+    a web page or the model says so. This protects against instructions hidden in web pages.
+  * Key combos that lock, log out or force quit are refused; cmd+q/w/delete/return need the user's consent.
+  * Sites from the settings (APP_BLOCKED) are refused here and again in the app."""
+
+import base64
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+
+from . import config, i18n
+
+LINK = None              # app_link.AppLink, set by connect()
+SHOT_MAX_EDGE = 1280     # longest edge of a screenshot (never upscaled)
+SHOT_QUALITY = 0.7
+
+
+class ScreenError(Exception):
+    """Readable message for the model / the user."""
+
+
+def connect(link):
+    global LINK
+    LINK = link
+    try:
+        link.blocklist(config.BLOCKED)
+    except Exception:
+        pass
+
+
+def hands_allowed():
+    return config.setting("hands")
+
+
+def _link():
+    if LINK is None:
+        raise ScreenError(i18n.t("app_missing"))
+    return LINK
+
+
+# ---------------------------------------------------------------------------
+# Blocked sites (text check; the app checks window titles / page addresses again)
+# ---------------------------------------------------------------------------
+def _flat(text):
+    """lower case, without spaces/dots/dashes: "Example Shop.com" -> "exampleshopcom"."""
+    return re.sub(r"[\s.\-_/:]+", "", (text or "").lower())
+
+
+def blocked(text, sites=None):
+    """Reason (str) if the text mentions a blocked site, else None."""
+    sites = config.BLOCKED if sites is None else sites
+    raw, flat = (text or "").lower(), _flat(text)
+    for site in sites:
+        s = site.strip().lower()
+        if not s:
+            continue
+        if s in raw or (len(_flat(s)) >= 4 and _flat(s) in flat):
+            return i18n.t("blocked_site")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# What the user said themselves (deterministic, from THEIR sentence, never from the screen)
+# ---------------------------------------------------------------------------
+NEVER_WORDS = [
+    # en
+    "buy", "buy now", "pay", "pay now", "checkout", "check out", "place order", "order now", "purchase",
+    "complete purchase", "transfer money", "send money", "donate", "top up", "deposit", "withdraw", "swap",
+    "subscribe now", "start subscription", "upgrade now", "add payment method", "1 click", "buy with 1 click",
+    # de
+    "kaufen", "jetzt kaufen", "kaufe", "bezahlen", "jetzt bezahlen", "jetzt zahlen", "zur kasse", "kasse",
+    "bestellen", "jetzt bestellen", "zahlungspflichtig bestellen", "kaufen und bezahlen", "überweisen",
+    "überweisung", "geld senden", "spenden", "guthaben aufladen", "einzahlen", "auszahlen", "abo abschließen",
+    "jetzt upgraden", "mit 1 click kaufen", "zahlungsmethode hinzufügen",
+]
+CONSENT_WORDS = {
+    "submit": ["send", "send now", "submit", "post", "publish", "tweet", "comment", "reply",
+               "senden", "absenden", "abschicken", "posten", "veröffentlichen", "einreichen", "jetzt senden",
+               "kommentieren", "antworten"],
+    "delete": ["delete", "remove", "trash", "move to trash", "empty trash", "uninstall", "delete account",
+               "cancel subscription", "discard", "erase", "clear all",
+               "löschen", "entfernen", "papierkorb", "in den papierkorb legen", "papierkorb leeren",
+               "deinstallieren", "konto löschen", "kündigen", "leeren", "verwerfen"],
+    "sign_in": ["log in", "login", "sign in", "sign up", "register", "create account", "continue with google",
+                "continue with apple", "authorize", "allow access", "grant access",
+                "anmelden", "einloggen", "registrieren", "konto erstellen", "mit google anmelden",
+                "mit apple anmelden", "autorisieren", "zulassen"],
+    "quit": ["quit", "force quit", "restart", "shut down", "log out", "sign out",
+             "beenden", "sofort beenden", "neustart", "ausschalten", "abmelden"],
+}
+_CONSENT_SAID = {
+    "submit": re.compile(r"(send|schick|absend|post|publish|veröffentlich|veroeffentlich|abschick|submit|"
+                         r"enter\b|eingabe|confirm|bestätig|bestaetig|kommentier|comment|tweet|"
+                         r"teil\w* (es|das|ihn|sie)|share (it|this|that))", re.IGNORECASE),
+    "delete": re.compile(r"(lösch|loesch|entfern|delete|remove|erase|trash|papierkorb|uninstall|deinstallier|"
+                         r"kündig|kuendig|unsubscribe|discard|verwirf|verwerf|weg damit|wegmach|"
+                         r"mach\w* .* weg|get rid of|clear (it|this|that|all|everything))", re.IGNORECASE),
+    "sign_in": re.compile(r"(anmeld|einlogg|log dich|login|log ?in|sign ?in|sign ?up|registrier|register|"
+                          r"autorisier|authori[sz]|erlaub|zulass|allow|grant access)", re.IGNORECASE),
+    "quit": re.compile(r"(beend|quit|schließ|schliess|close|mach\w* .* zu\b|zumach|neustart|neu starten|"
+                       r"restart|ausschalt|shut ?down|abmeld|log dich aus|ausloggen|log ?out|sign ?out|exit)",
+                       re.IGNORECASE),
+}
+
+
+def consents(said):
+    """Which sensitive things did the user explicitly ask for in their sentence? Subset of CONSENT_WORDS."""
+    return {group for group, pattern in _CONSENT_SAID.items() if pattern.search(said or "")}
+
+
+def rules(said):
+    """Word lists for the app (it checks the element under every click BEFORE clicking)."""
+    given = consents(said)
+    needs = [w for group, words in CONSENT_WORDS.items() if group not in given for w in words]
+    return {"never": NEVER_WORDS, "needs_consent": needs, "allow_submit": "submit" in given,
+            "blocked": list(config.BLOCKED)}
+
+
+# ---------------------------------------------------------------------------
+# Keys
+# ---------------------------------------------------------------------------
+_MODS = {"command": "cmd", "cmd": "cmd", "meta": "cmd", "super": "cmd", "win": "cmd", "⌘": "cmd",
+         "option": "alt", "opt": "alt", "alt": "alt", "⌥": "alt", "control": "ctrl", "ctrl": "ctrl", "ctl": "ctrl",
+         "⌃": "ctrl", "shift": "shift", "⇧": "shift"}
+_KEYS = {"enter": "return", "return": "return", "esc": "escape", "escape": "escape", "del": "forwarddelete",
+         "backspace": "delete", "delete": "delete", "forwarddelete": "forwarddelete", "tab": "tab", "space": "space",
+         "leertaste": "space", "left": "left", "right": "right", "up": "up", "down": "down", "home": "home",
+         "end": "end", "pageup": "pageup", "pagedown": "pagedown", "page_up": "pageup", "page_down": "pagedown",
+         "plus": "plus", "=": "equal", "equal": "equal", "equals": "equal", "minus": "minus", "-": "minus",
+         "[": "leftbracket", "]": "rightbracket", ",": "comma", ".": "period", "/": "slash",
+         "arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down",
+         **{f"f{i}": f"f{i}" for i in range(1, 13)}}
+# never: lock screen, log out, force quit, empty trash without asking
+COMBO_NEVER = {"cmd+ctrl+q", "cmd+shift+q", "alt+cmd+shift+q", "alt+cmd+escape", "alt+cmd+shift+escape",
+               "alt+cmd+shift+delete", "cmd+ctrl+power", "alt+cmd+power", "cmd+ctrl+eject"}
+COMBO_CONSENT = {
+    "cmd+q": "quit", "cmd+w": "quit", "alt+cmd+w": "quit", "cmd+shift+w": "quit",
+    "cmd+delete": "delete", "cmd+shift+delete": "delete", "alt+cmd+delete": "delete",
+    "cmd+return": "submit", "cmd+shift+d": "submit", "cmd+shift+return": "submit",
+}
+_CONSENT_NAME = {"quit": {"de": "schließen/beenden", "en": "close/quit"},
+                 "delete": {"de": "löschen", "en": "delete"},
+                 "submit": {"de": "abschicken", "en": "send"}}
+
+
+def _combo(raw):
+    """'Cmd+Shift+T' -> 'cmd+shift+t'; 'cmd++' -> 'cmd+plus'."""
+    t = raw.strip().lower()
+    times = ""
+    m = re.match(r"^(.*?)\*(\d+)$", t)
+    if m:
+        t, times = m.group(1), "*" + m.group(2)
+    if t == "+":
+        t = "plus"
+    elif t.endswith("++"):
+        t = t[:-1] + "plus"
+    parts = [p for p in t.split("+") if p]
+    if not parts:
+        raise ScreenError(f"Empty key: {raw}")
+    *mods, key = parts
+    norm = set()
+    for x in mods:
+        if x not in _MODS:
+            raise ScreenError(f"Unknown modifier '{x}' in {raw}")
+        norm.add(_MODS[x])
+    key = _KEYS.get(key, key)
+    if len(key) != 1 and key not in _KEYS.values():
+        raise ScreenError(f"Unknown key '{key}' in {raw}")
+    return "+".join(sorted(norm) + [key]) + times
+
+
+def check_keys(sequence, said=""):
+    """Normalise a key sequence for 'press' and apply the rules. Returns the normalised sequence."""
+    given = consents(said)
+    out = []
+    for part in (sequence or "").split():
+        k = _combo(part)
+        bare = k.split("*")[0]
+        if bare in COMBO_NEVER:
+            raise ScreenError(f"The shortcut {part} is never allowed (it locks, logs out or force quits).")
+        group = COMBO_CONSENT.get(bare)
+        if group and group not in given:
+            what = _CONSENT_NAME[group].get(config.LANG_SHORT, _CONSENT_NAME[group]["en"])
+            raise ScreenError(f"{part} would {what} – only when the user explicitly says so.")
+        out.append(k)
+    if not out:
+        raise ScreenError("No key given.")
+    return " ".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Screenshot
+# ---------------------------------------------------------------------------
+LAST_SHOT = {"w": 0, "h": 0, "t": 0.0}   # pixel size of the last screenshot (for coordinates)
+
+
+def look():
+    """Fresh screenshot. Returns (jpeg_b64, info) with info = {w, h, app, window, mouse}."""
+    ok, text = _link().screenshot(SHOT_MAX_EDGE, SHOT_QUALITY)
+    if not ok:
+        raise ScreenError(text)
+    path = None
+    try:
+        info = json.loads(text)
+        path = Path(info.pop("path"))
+        raw = path.read_bytes()
+    except Exception as e:
+        raise ScreenError(f"The screenshot arrived broken ({e}).")
+    finally:
+        if path is not None:
+            try:
+                path.unlink()
+            except Exception:
+                pass
+    LAST_SHOT.update(w=int(info.get("w") or 0), h=int(info.get("h") or 0), t=time.monotonic())
+    return base64.b64encode(raw).decode("ascii"), info
+
+
+def info_text(info):
+    parts = [f"image {info.get('w')}×{info.get('h')} px"]
+    if info.get("app"):
+        parts.append(f"front app: {info['app']}" + (f" – “{info['window'][:80]}”" if info.get("window") else ""))
+    if info.get("mouse"):
+        parts.append(f"mouse at {info['mouse'][0]},{info['mouse'][1]}")
+    return " · ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Command lines -> steps for the app
+# ---------------------------------------------------------------------------
+_NUM = r"(-?\d+(?:\.\d+)?)"
+_OPEN_Q = "\"„“«‚'"
+_CLOSE_Q = "\"“”»‘'"
+_SCROLL_WORD = {"down": 1, "runter": 1, "unten": 1, "up": -1, "hoch": -1, "rauf": -1, "oben": -1}
+
+
+def _clean_line(z):
+    z = (z or "").strip()
+    z = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", z)        # bullets
+    z = z.strip("`").strip()
+    if not any(c in z for c in _OPEN_Q):                  # click(10, 20) -> click 10 20
+        z = re.sub(r"[(),]", " ", z)
+    return re.sub(r"[ \t]+", " ", z).strip()
+
+
+def _quoted(rest):
+    """'"Hello „world“"' -> 'Hello „world“' (only the outer pair goes)."""
+    t = (rest or "").strip()
+    if len(t) >= 2 and t[0] in _OPEN_Q and t[-1] in _CLOSE_Q:
+        return t[1:-1]
+    return t.strip(_OPEN_Q + _CLOSE_Q)
+
+
+def parse_line(line, said=""):
+    """One command line -> step dict for the app, ("open", target) or None (prose/empty)."""
+    z = _clean_line(line)
+    if not z:
+        return None
+    m = re.match(r"^(\w+)\b\s*(.*)$", z)
+    if not m:
+        return None
+    verb, rest = m.group(1).lower(), m.group(2).strip()
+    nums = [float(x) for x in re.findall(_NUM, rest)] if not any(c in rest for c in _OPEN_Q) else []
+
+    def need(n):
+        if len(nums) < n:
+            raise ScreenError(f"'{line.strip()}': numbers missing (X Y in pixels of the last screenshot).")
+
+    if verb in ("click", "klick", "klicke", "tap"):
+        need(2)
+        button = "right" if re.search(r"\b(right|rechts)\b", rest) else \
+            "middle" if re.search(r"\b(middle|mitte)\b", rest) else "left"
+        count = 2 if re.search(r"\bx2\b|\bdouble\b", rest) else 3 if re.search(r"\bx3\b|\btriple\b", rest) else 1
+        return {"op": "click", "x": nums[0], "y": nums[1], "button": button, "count": count, "line": z}
+    if verb in ("rightclick", "right_click", "rechtsklick", "contextclick"):
+        need(2)
+        return {"op": "click", "x": nums[0], "y": nums[1], "button": "right", "count": 1, "line": z}
+    if verb in ("double", "doubleclick", "dblclick", "doppelklick", "double_click"):
+        need(2)
+        return {"op": "click", "x": nums[0], "y": nums[1], "button": "left", "count": 2, "line": z}
+    if verb in ("triple", "tripleclick", "triple_click"):
+        need(2)
+        return {"op": "click", "x": nums[0], "y": nums[1], "button": "left", "count": 3, "line": z}
+    if verb in ("move", "hover", "mouse_move"):
+        need(2)
+        return {"op": "move", "x": nums[0], "y": nums[1], "line": z}
+    if verb in ("drag", "ziehe", "ziehen"):
+        need(4)
+        return {"op": "drag", "x": nums[0], "y": nums[1], "x2": nums[2], "y2": nums[3], "line": z}
+    if verb in ("scroll", "scrolle", "scrollen"):
+        direction = next((d for w, d in _SCROLL_WORD.items() if re.search(rf"\b{w}\b", rest.lower())), None)
+        if direction is not None:          # scroll down [N] (N pixels, else 400) at the mouse / window centre
+            amount = nums[-1] if nums else 400
+            return {"op": "scroll", "dx": 0, "dy": direction * abs(amount), "line": z}
+        need(4)
+        return {"op": "scroll", "x": nums[0], "y": nums[1], "dx": nums[2], "dy": nums[3], "line": z}
+    if verb in ("type", "write", "tippe", "schreib"):
+        text = _quoted(rest).replace("\\n", "\n").replace("\\t", "\t")
+        if not text:
+            raise ScreenError(f"'{line.strip()}': no text in quotes.")
+        if len(text) > 2000:
+            raise ScreenError("Text too long (at most 2000 characters).")
+        reason = blocked(text)
+        if reason:
+            raise ScreenError(reason)
+        if "\n" in text and "submit" not in consents(said):
+            text = text.replace("\n", " ")   # a line break would mean "send" in chats
+        return {"op": "type", "text": text, "line": z}
+    if verb in ("press", "key", "keys", "hotkey", "keypress", "drück", "drücke", "druecke"):
+        return {"op": "key", "keys": check_keys(rest, said), "line": z}
+    if verb in ("wait", "sleep", "pause", "warte"):
+        ms = nums[0] if nums else 500
+        return {"op": "wait", "ms": max(0, min(10000, ms)), "line": z}
+    if verb in ("open", "öffne", "oeffne", "launch"):
+        target = _quoted(rest).strip()
+        if not target:
+            raise ScreenError(f"'{line.strip()}': what should I open?")
+        return ("open", target)
+    if verb in ("say", "note", "done", "comment"):
+        return None
+    raise ScreenError(f"Unknown command '{verb}'. Allowed: click, double, rightclick, move, drag, scroll, type, "
+                      "press, wait, open.")
+
+
+_WEB = re.compile(r"^(https?://|mailto:)", re.IGNORECASE)
+_DOMAIN = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(/\S*)?$", re.IGNORECASE)
+_BROWSERS = {"safari": "Safari", "google chrome": "Google Chrome", "chrome": "Google Chrome", "firefox": "Firefox",
+             "arc": "Arc", "brave browser": "Brave Browser", "microsoft edge": "Microsoft Edge"}
+
+
+def _open(target, browser):
+    """open "Safari" / open "https://…" – on the Mac itself, in front. Returns (result line, browser)."""
+    reason = blocked(target)
+    if reason:
+        raise ScreenError(reason)
+    if _WEB.match(target) or _DOMAIN.match(target):
+        url = target if _WEB.match(target) else "https://" + target
+        r = subprocess.run(["open", "-a", browser, url] if browser else ["open", url], capture_output=True, timeout=15)
+        ok = r.returncode == 0
+        return (f'open "{target}" ({"ok" + (", in " + browser if browser else "") if ok else "failed"})'), browser
+    found = find_target(target)
+    if not found or found[0] != "app":
+        raise ScreenError(f"I don't know '{target}' as an app. Only apps from the Applications folders.")
+    name = found[1]
+    r = subprocess.run(["open", "-a", name], capture_output=True, timeout=15)
+    if name.lower() in _BROWSERS:
+        browser = _BROWSERS[name.lower()]
+    return (f'open "{name}" (ok)' if r.returncode == 0 else f'open "{name}" (failed)'), browser
+
+
+def run_lines(lines, said=""):
+    """Run command lines (see module doc). said = the user's sentence (for consents).
+    Returns (ok, list of result lines)."""
+    if isinstance(lines, str):
+        lines = [z for z in lines.splitlines() if z.strip()]
+    for z in lines:
+        reason = blocked(z)
+        if reason:
+            raise ScreenError(reason)
+    parts = []                      # [("steps", [...]) | ("open", target)]
+    for z in lines:
+        s = parse_line(z, said)
+        if s is None:
+            continue
+        if isinstance(s, tuple):
+            parts.append(s)
+        elif parts and parts[-1][0] == "steps":
+            parts[-1][1].append(s)
+        else:
+            parts.append(("steps", [s]))
+    if not parts:
+        raise ScreenError("No executable line found.")
+    w, h = LAST_SHOT["w"], LAST_SHOT["h"]
+    needs_shot = any(k == "steps" and any("x" in s for s in v) for k, v in parts)
+    if needs_shot and not (w and h):
+        raise ScreenError(i18n.t("no_screenshot"))
+    r = rules(said)
+    results, browser, ok = [], None, True
+    for kind, what in parts:
+        if kind == "open":
+            line, browser = _open(what, browser)
+            results.append(line)
+            if line.endswith("(failed)"):
+                ok = False
+                break
+            time.sleep(0.4)
+            continue
+        good, text = _link().act(what, w, h, r, timeout=20 + sum(s.get("ms", 0) for s in what) / 1000)
+        results.extend(text.splitlines() or [text])
+        if not good:
+            ok = False
+            break
+    return ok, results
+
+
+# ---------------------------------------------------------------------------
+# Guide mode (only draws, never clicks)
+# ---------------------------------------------------------------------------
+def draw(lines):
+    """point X Y "label" | circle X Y R | arrow X1 Y1 X2 Y2 | box X Y W H | clear. Old drawings disappear."""
+    if isinstance(lines, str):
+        lines = [z for z in lines.splitlines() if z.strip()]
+    w, h = LAST_SHOT["w"], LAST_SHOT["h"]
+    shapes = []
+    for raw in lines:
+        z = _clean_line(raw)
+        m = re.match(r"^(\w+)\b\s*(.*)$", z)
+        if not m:
+            continue
+        verb, rest = m.group(1).lower(), m.group(2)
+        label = ""
+        q = next((i for i, c in enumerate(rest) if c in _OPEN_Q), -1)
+        if q >= 0:
+            label = _quoted(rest[q:])
+            rest = rest[:q]
+        nums = [float(x) for x in re.findall(_NUM, re.sub(r"[(),]", " ", rest))]
+        reason = blocked(label)
+        if reason:
+            raise ScreenError(reason)
+        if verb == "clear":
+            continue
+        if verb in ("point", "label", "mark") and len(nums) >= 2:
+            shapes.append({"shape": "point", "x": nums[0], "y": nums[1], "label": label[:120]})
+        elif verb == "circle" and len(nums) >= 2:
+            shapes.append({"shape": "circle", "x": nums[0], "y": nums[1], "r": nums[2] if len(nums) > 2 else 40})
+        elif verb == "arrow" and len(nums) >= 4:
+            shapes.append({"shape": "arrow", "x": nums[0], "y": nums[1], "x2": nums[2], "y2": nums[3]})
+        elif verb in ("box", "highlight", "rect") and len(nums) >= 4:
+            shapes.append({"shape": "box", "x": nums[0], "y": nums[1], "w": nums[2], "h": nums[3]})
+        else:
+            raise ScreenError(f"Guide mode only draws (point/circle/arrow/box/clear), not: {raw.strip()}")
+    if shapes and not (w and h):
+        raise ScreenError(i18n.t("no_screenshot"))
+    ok, text = _link().draw(shapes, w, h)
+    if not ok:
+        raise ScreenError(text)
+    return text
+
+
+def stop():
+    """Stop typing/clicking at once, remove drawings."""
+    if LINK is not None:
+        LINK.cancel()
+    return i18n.t("stopped")
+
+
+# ---------------------------------------------------------------------------
+# Quick open: "open Safari" / "öffne YouTube" without the model
+# ---------------------------------------------------------------------------
+_APP_DIRS = ("/Applications", "/System/Applications", "/System/Applications/Utilities",
+             str(Path.home() / "Applications"))
+# never via quick open / open: passwords, terminals, installers, script tools
+_APP_NEVER = {"passwords", "terminal", "migration assistant", "disk utility", "script editor", "automator",
+              "keychain access", "iterm", "warp", "ghostty", "kitty", "alacritty", "boot camp assistant",
+              "claude code url handler"}
+_ALIASES = {
+    # de
+    "notizen": "Notes", "kalender": "Calendar", "rechner": "Calculator", "taschenrechner": "Calculator",
+    "nachrichten": "Messages", "fotos": "Photos", "erinnerungen": "Reminders", "karten": "Maps", "musik": "Music",
+    "einstellungen": "System Settings", "systemeinstellungen": "System Settings", "wetter": "Weather",
+    "uhr": "Clock", "vorschau": "Preview", "kontakte": "Contacts", "bücher": "Books", "kamera": "Photo Booth",
+    "sprachmemos": "VoiceMemos", "aktien": "Stocks", "telefon": "Phone", "spiele": "Games", "schach": "Chess",
+    # en
+    "settings": "System Settings", "system settings": "System Settings", "calculator": "Calculator",
+    "notes": "Notes", "calendar": "Calendar", "messages": "Messages", "photos": "Photos", "reminders": "Reminders",
+    "maps": "Maps", "music": "Music", "weather": "Weather", "clock": "Clock", "preview": "Preview",
+    "contacts": "Contacts", "books": "Books", "camera": "Photo Booth", "voice memos": "VoiceMemos",
+    "stocks": "Stocks", "phone": "Phone", "games": "Games", "chess": "Chess", "mail": "Mail",
+    # both
+    "chrome": "Google Chrome", "vs code": "Visual Studio Code", "vscode": "Visual Studio Code",
+    "app store": "App Store",
+}
+_PLURAL_DE = {"notizen", "nachrichten", "fotos", "erinnerungen", "karten", "einstellungen", "systemeinstellungen",
+              "kontakte", "bücher", "sprachmemos", "aktien", "spiele"}
+
+
+def _sites():
+    de = config.LANG_SHORT == "de"
+    return {"youtube": "https://www.youtube.com", "google": "https://www.google.com",
+            "tiktok": "https://www.tiktok.com", "wikipedia": f"https://{config.LANG_SHORT}.wikipedia.org",
+            "twitch": "https://www.twitch.tv", "netflix": "https://www.netflix.com", "github": "https://github.com",
+            "instagram": "https://www.instagram.com", "amazon": "https://www.amazon.de" if de else "https://www.amazon.com",
+            "reddit": "https://www.reddit.com", "gmail": "https://mail.google.com"}
+
+
+_OPEN_SENTENCE = re.compile(
+    r"^(?:bitte\s+|kannst du\s+|kannst du mir\s+|please\s+|can you\s+|could you\s+)?"
+    r"(?:öffne|oeffne|starte|start|mach|mache|öffnen|starten|open|launch|bring up|pull up)\s+(?:mir\s+|me\s+)?"
+    r"(?:mal\s+)?(?:bitte\s+)?(?:die app\s+|das programm\s+|die seite\s+|die webseite\s+|the app\s+|the website\s+)?"
+    r"(.+?)"
+    r"(?:\s+auf|\s+an|\s+up)?(?:\s+bitte|\s+mal|\s+please|\s+for me)?\s*[.!?]?\s*$", re.IGNORECASE)
+_MORE_TASK = re.compile(r"\b(und|dann|danach|such|suche|schreib|klick|spiel|geh|and|then|search|type|write|click|"
+                        r"play|go)\b", re.IGNORECASE)
+_OPEN_PART = re.compile(r"\b(?:öffne|oeffne|starte|mach|open|launch)\s+(?:mir\s+|mal\s+|bitte\s+|die app\s+|the\s+)*"
+                        r"([\wäöüß.\-]+(?:\s+[\wäöüß.\-]+)?)", re.IGNORECASE)
+
+
+def _apps():
+    found = {}
+    for folder in _APP_DIRS:
+        try:
+            for name in os.listdir(folder):
+                if name.endswith(".app"):
+                    found[name[:-4].lower()] = name[:-4]
+        except OSError:
+            pass
+    return found
+
+
+def find_target(word):
+    """'safari' -> ('app', 'Safari'); 'youtube' -> ('web', url); unknown -> None."""
+    w = word.strip().strip("\"„“").lower()
+    w = re.sub(r"^(die|das|der|den|the|my)\s+", "", w)
+    apps = _apps()
+    sites = _sites()
+    name = _ALIASES.get(w)
+    if name and name.lower() in apps:
+        w = name.lower()
+    if w in apps and w not in _APP_NEVER:
+        return ("app", apps[w])
+    if w in sites:
+        return ("web", sites[w])
+    # cut-off words from speech recognition ("safar" -> Safari): unique prefix from 4 letters
+    if len(w) >= 4 and " " not in w:
+        candidates = {apps[a] for a in apps if a.startswith(w) and a not in _APP_NEVER}
+        candidates |= {apps[n.lower()] for d, n in _ALIASES.items() if d.startswith(w) and n.lower() in apps}
+        site_hits = {u for k, u in sites.items() if k.startswith(w)}
+        if len(candidates) == 1 and not site_hits:
+            return ("app", candidates.pop())
+        if len(site_hits) == 1 and not candidates:
+            return ("web", site_hits.pop())
+    if _DOMAIN.match(w) and " " not in w:
+        return ("web", "https://" + w)
+    return None
+
+
+def _without_address(said):
+    name = re.escape(config.APP_NAME.lower())
+    return re.sub(rf"^.*?\b(hey\s+|hi\s+|hallo\s+|ok\s+)?{name}\b[\s,.!?]*", "", (said or "").strip(),
+                  count=1, flags=re.IGNORECASE)
+
+
+def find_open(said):
+    """Recognise only: (word, target) for a pure open command, else None."""
+    t = _without_address(said)
+    m = _OPEN_SENTENCE.match(t)
+    if m and not _MORE_TASK.search(m.group(1)):
+        target = find_target(m.group(1))
+        if target:
+            return (m.group(1), target)
+    for m in _OPEN_PART.finditer(t):
+        rest = t[m.end():]
+        if _MORE_TASK.search(rest):
+            return None
+        for word in (m.group(1), m.group(1).split()[0]):
+            target = find_target(word)
+            if target:
+                return (word, target)
+    return None
+
+
+def quick_open(said):
+    """Pure open commands without the model. Returns the spoken answer or None (not mine -> the model)."""
+    reason = blocked(said)
+    if reason and _OPEN_SENTENCE.match(_without_address(said)):
+        return reason
+    found = find_open(said)
+    if not found:
+        return None
+    word, (kind, what) = found
+    reason = blocked(what) or blocked(word)
+    if reason:
+        return reason
+    try:
+        if kind == "web":
+            subprocess.run(["open", what], capture_output=True, timeout=10)
+            name = {"youtube": "YouTube", "tiktok": "TikTok", "github": "GitHub"}.get(
+                word.strip().lower(), word.strip().capitalize())
+            return i18n.t("is_open", name=name)
+        r = subprocess.run(["open", "-a", what], capture_output=True, timeout=15)
+        if r.returncode != 0:
+            return i18n.t("open_failed", name=what)
+        spoken = re.sub(r"^(die|das|der|den|the|my)\s+", "", word.strip().strip("\"„“").lower())
+        if _ALIASES.get(spoken) == what and spoken not in ("chrome", "vscode", "vs code", "app store"):
+            name = spoken.title()
+            if spoken in _PLURAL_DE and config.LANG_SHORT == "de":
+                return i18n.t("are_open", name=name)
+            return i18n.t("is_open", name=name)
+        return i18n.t("is_open", name=what)
+    except subprocess.TimeoutExpired:
+        return i18n.t("open_failed", name=what)
+
+
+def is_complete_command(said):
+    """For the listener: is the text already a complete instant/open command (send at once)?"""
+    t = _without_address(said)
+    return bool(t) and bool(find_instant(t) or find_open(t))
+
+
+# ---------------------------------------------------------------------------
+# Instant commands (German + English, no model, < 0.3 s). 40 px = one scroll line.
+# ---------------------------------------------------------------------------
+SCROLL_NORMAL = 400
+SCROLL_BIT = 140
+_FILL = re.compile(r"\b(bitte|mal|doch|einfach|jetzt|hey|kannst du|könntest du|kurz|please|can you|could you|"
+                   r"just|now)\b[,]?", re.IGNORECASE)
+_BIT_DE = r"(ein (bisschen|bissel|stück|wenig)|etwas|leicht)"
+_BIT_EN = r"(a (little|bit|little bit|tiny bit)|slightly)"
+_INSTANT = [
+    # (pattern, step, caption key)
+    (rf"^(scroll\w*|geh\w*) {_BIT_DE} (runter|nach unten|herunter)$|^{_BIT_DE} (runter|nach unten)( scrollen)?$"
+     rf"|^scroll down {_BIT_EN}$|^scroll {_BIT_EN} down$",
+     {"op": "scroll", "dx": 0, "dy": SCROLL_BIT}, "bit_down"),
+    (rf"^(scroll\w*|geh\w*) {_BIT_DE} (hoch|rauf|nach oben)$|^{_BIT_DE} (hoch|rauf|nach oben)( scrollen)?$"
+     rf"|^scroll up {_BIT_EN}$|^scroll {_BIT_EN} up$",
+     {"op": "scroll", "dx": 0, "dy": -SCROLL_BIT}, "bit_up"),
+    (r"^(scroll\w* )?(runter|nach unten|herunter)( scrollen)?$|^runterscrollen$|^scroll\w*$|^scroll down$"
+     r"|^page down$|^go down$",
+     {"op": "scroll", "dx": 0, "dy": SCROLL_NORMAL}, "scrolled_down"),
+    (r"^(scroll\w* )?(hoch|rauf|nach oben)( scrollen)?$|^hochscrollen$|^scroll up$|^page up$|^go up$",
+     {"op": "scroll", "dx": 0, "dy": -SCROLL_NORMAL}, "scrolled_up"),
+    (r"^(noch ?mal|nochmal|noch einmal|weiter|mehr|noch mehr|weiter so|again|once more|more|keep scrolling"
+     r"|scroll more|keep going)$", "again", "again"),
+    (rf"^(noch )?{_BIT_DE} mehr$|^noch {_BIT_DE}$|^{_BIT_EN} more$|^bit more$", "bit_more", "bit_more"),
+    (r"^(nächste[rnms]?|zum nächsten) tab$|^tab weiter$|^(go to the |switch to the )?next tab$",
+     {"op": "key", "keys": "ctrl+tab"}, "next_tab"),
+    (r"^(vorherige[rnms]?|letzte[rnms]?|zum vorherigen|zum letzten) tab$|^tab zurück$"
+     r"|^(go to the |switch to the )?(previous|prev|last) tab$",
+     {"op": "key", "keys": "ctrl+shift+tab"}, "prev_tab"),
+    (r"^(einen |ein )?neue[rnms]? tab( auf| öffnen)?$|^(öffne|mach) (einen |ein )?neue[rnms]? tab( auf)?$"
+     r"|^(open )?(a )?new tab$",
+     {"op": "key", "keys": "cmd+t"}, "new_tab"),
+    (r"^(schließ\w*|schliess\w*|mach) (den |diesen )?tab( zu)?$|^tab (schließen|zu)$|^close (the |this )?tab$",
+     {"op": "key", "keys": "cmd+w"}, "close_tab"),
+    (r"^(neu laden|aktualisier\w*|seite neu laden|lad\w* (die seite )?neu)$|^(reload|refresh)( the page| this page)?$",
+     {"op": "key", "keys": "cmd+r"}, "reloaded"),
+    (r"^(geh\w* )?zurück$|^eine seite zurück$|^(go )?back$",
+     {"op": "key", "keys": "cmd+leftbracket"}, "back"),
+    (r"^(geh\w* )?(vor|vorwärts)$|^eine seite vor$|^(go )?forward$",
+     {"op": "key", "keys": "cmd+rightbracket"}, "forward"),
+    (r"^(zoom\w* )?(rein|hinein)$|^reinzoomen$|^(mach\w* )?(größer)$|^zoom in$|^(make it )?bigger$",
+     {"op": "key", "keys": "cmd+plus"}, "zoom_in"),
+    (r"^(zoom\w* )?(raus|heraus)$|^rauszoomen$|^(mach\w* )?(kleiner)$|^zoom out$|^(make it )?smaller$",
+     {"op": "key", "keys": "cmd+minus"}, "zoom_out"),
+]
+_VOLUME = [
+    (r"^(mach\w* )?(lauter|ton lauter)$|^(louder|volume up|turn it up)$", +12, "louder"),
+    (r"^(mach\w* )?(leiser|ton leiser)$|^(quieter|volume down|turn it down)$", -12, "quieter"),
+    (r"^(ton aus|stumm|mute|stummschalten|mute the sound)$", "off", "muted"),
+    (r"^(ton an|ton wieder an|laut|unmute|sound on)$", "on", "unmuted"),
+]
+_PAUSE = re.compile(r"^(pause|pausier\w*|stopp? (das )?(video|lied|musik)|play|abspielen|weiter abspielen|"
+                    r"spiel weiter|weiterspielen|resume|stop the (video|music|song)|pause the (video|music|song))$")
+_last_scroll = {"t": 0.0, "dy": 0}   # "again"/"more" only right after a scroll
+
+
+def instant_successes():
+    """Captions that are shown but not spoken (success is visible on screen)."""
+    keys = [k for _, _, k in _INSTANT] + [k for _, _, k in _VOLUME] + ["okay"]
+    return {txt for k in keys for txt in i18n.all_languages(k)}
+
+
+def _clean(said):
+    t = _FILL.sub(" ", (said or "").lower())
+    t = re.sub(r"[.!?,;:]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _volume(step):
+    if step == "off":
+        script = "set volume output muted true"
+    elif step == "on":
+        script = "set volume output muted false"
+    else:
+        script = (f"set v to (output volume of (get volume settings)) + ({step})\n"
+                  "if v > 100 then set v to 100\nif v < 0 then set v to 0\n"
+                  "set volume output volume v\nset volume output muted false")
+    subprocess.run(["osascript", "-e", script], capture_output=True, timeout=5)
+
+
+def _front_app():
+    r = subprocess.run(["osascript", "-e", 'tell application "System Events" to get name of first '
+                        'application process whose frontmost is true'], capture_output=True, text=True, timeout=5)
+    return r.stdout.strip()
+
+
+def find_instant(said):
+    """Only recognise: ("volume", step, key) | ("pause", None, None) | ("hand", step, key) | None."""
+    t = _clean(_without_address(said))
+    if not t or len(t) > 40:
+        return None
+    for pattern, step, key in _VOLUME:
+        if re.match(pattern, t):
+            return ("volume", step, key)
+    if _PAUSE.match(t):
+        return ("pause", None, None)
+    for pattern, step, key in _INSTANT:
+        if re.match(pattern, t):
+            if step in ("again", "bit_more"):
+                if time.monotonic() - _last_scroll["t"] > 15 or not _last_scroll["dy"]:
+                    return None   # no scroll just before -> normal conversation
+                dy = _last_scroll["dy"] if step == "again" else int(_last_scroll["dy"] / 2) or 40
+                step = {"op": "scroll", "dx": 0, "dy": dy}
+            return ("hand", dict(step), key)
+    return None
+
+
+def instant_command(said):
+    """Short control sentences without the model. Returns the caption/answer or None (not mine)."""
+    hit = find_instant(said)
+    if not hit:
+        return None
+    kind, step, key = hit
+    if kind == "volume":
+        _volume(step)
+        return i18n.t(key)
+    if kind == "pause":
+        if _front_app() == "Spotify":
+            subprocess.run(["osascript", "-e", 'tell application "Spotify" to playpause'], capture_output=True,
+                           timeout=5)
+            return i18n.t("okay")
+        step, key = {"op": "key", "keys": "space"}, "okay"   # videos/players: space = pause/play
+    if not hands_allowed():
+        return i18n.t("hands_off")
+    step["line"] = said.strip()[:40]
+    # the user said it themselves (e.g. "close tab") -> their words count as consent
+    ok, text = _link().act([step], LAST_SHOT["w"] or 1, LAST_SHOT["h"] or 1, rules(said), timeout=8)
+    if not ok:
+        return text.split(": ", 1)[-1] if text else i18n.t("app_missing")
+    if step["op"] == "scroll":
+        _last_scroll.update(t=time.monotonic(), dy=step["dy"])
+    return i18n.t(key)
+
+
+# ---------------------------------------------------------------------------
+# Screen sentences (the fast hands look at a fresh screenshot first)
+# ---------------------------------------------------------------------------
+_SCREEN_WORDS = re.compile(
+    # de
+    r"\b(klick\w*|drück\w*|tipp\w*|schreib\w*|such\w*|scroll\w*|öffne\w*|oeffne\w*|mach\w* .*\b(auf|zu)\b|"
+    r"schließ\w*|schliess\w*|geh\w* (auf|zu|in)|spiele?\b|starte?\w*|bildschirm|fenster|tab\b|"
+    r"browser|safari|chrome|youtube|spotify|seite|markier\w*|kopier\w*|einfüg\w*|lösch\w*|loesch\w*|"
+    r"rückgängig|rueckgaengig|entfern\w*|korrigier\w*|abschick\w*|schick\w*\s+(?:das\s+|es\s+)?ab|eingabetaste|"
+    r"geh\w* zurück|nächste[sn]? (lied|video|song|tab|seite|folge)|pause|lauter|leiser|zoom\w*|"
+    r"wähl\w*|anmach\w*|ausmach\w*|zeig\w* (mir )?(wo|wie|was|den|die|das)|was (siehst|steht|ist) (du|da|hier|auf)|"
+    r"schau\w* (mal )?(auf|nach|hier)|"
+    # en
+    r"click\w*|press\b|tap\b|type\b|typing|write\b|search\b|searching|scroll\w*|open\b|close\b|go to|navigate|"
+    r"screen|window|select\w*|copy\b|paste\b|delete\b|remove\b|undo\b|submit\b|send\b|"
+    r"show me (where|how)|what('s| is) on (my |the )?screen|what do you see|look at|"
+    r"next (song|video|tab|page)|previous (song|video|tab|page)|play\b|mute\b|drag\w*|"
+    r"fill (in|out)|log ?in|sign ?in|sign ?up)\b",
+    re.IGNORECASE)
+TYPE_SENTENCE = re.compile(
+    r"\b(schreib\w*|tipp\w*|eintipp\w*|eingeb\w*|gib\b.*\bein\b|lösch\w*|loesch\w*|entfern\w*|"
+    r"rückgängig|rueckgaengig|markier\w*|korrigier\w*|abschick\w*|schick\w*\s+(?:das\s+|es\s+)?ab\b|"
+    r"eingabetaste|enter\b|type\b|write\b|delete\b|erase\b|remove\b|undo\b|select (all|everything)|"
+    r"correct\b|submit\b|send (it|this|that)\b)", re.IGNORECASE)
+
+
+def is_screen_sentence(text):
+    return bool(_SCREEN_WORDS.search(text or ""))
