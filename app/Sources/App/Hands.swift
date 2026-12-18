@@ -199,6 +199,7 @@ final class Hands {
     private func run(steps: [[String: Any]], w: Double, h: Double, rules: [String: Any], gen: Int) -> (Bool, String) {
         setActive(true)
         defer { setActive(false) }
+        textInput.targetPid = nil
         let mouseBefore = CGEvent(source: nil)?.location
         var lines: [String] = []
         var ok = true
@@ -425,6 +426,7 @@ final class Hands {
             }
             let count = Int(Hands.number(s["count"]) ?? 1)
             let button = s["button"] as? String ?? "left"
+            textInput.targetPid = textInput.windowOwner(at: p)   // later type/key steps go only into this app
             if secondMouse.enabled {
                 secondMouse.clickRing(double: count > 1)
                 if let how = clickWithoutMouse(p, button: button, count: count) {
@@ -525,12 +527,15 @@ final class Hands {
             if let reason = c.refusal { return (false, "\(line): " + tr("NOT pressed (default button). ", "NICHT gedrückt (Standardknopf). ") + reason) }
             consent = consent ?? c.consent
         }
-        let targetApp = TextInput.frontPid()
+        let targetApp = textInput.targetPid ?? TextInput.frontPid()
+        if TextInput.frontPid() != targetApp { return (false, "\(line): " + TextInput.otherAppInFront) }
+        keyRoute.begin(targetApp)
+        defer { keyRoute.end() }
         for (code, flags, times, _) in steps {
             for _ in 0..<times {
                 if IsSecureEventInputEnabled() { return (false, "\(line): " + tr("A password field opened – cancelled.", "Ein Passwortfeld ging auf – abgebrochen.")) }
                 if gen != textInput.currentGeneration { return (false, "\(line): \(cancelReason)") }
-                if TextInput.frontPid() != targetApp {
+                if keyRoute.dropped || TextInput.frontPid() != targetApp {
                     return (false, "\(line): " + TextInput.otherAppInFront)
                 }
                 for down in [true, false] {
@@ -543,6 +548,7 @@ final class Hands {
             usleep(30_000)
         }
         usleep(120_000)
+        if keyRoute.dropped { return (false, "\(line): " + TextInput.otherAppInFront) }
         return (true, "\(line): ok" + tr(" (in “\(f.app)”)", " (in „\(f.app)“)") + (consent.map(consentMark) ?? ""))
     }
 }

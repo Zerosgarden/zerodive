@@ -188,3 +188,82 @@ enum ReturnPolicy {
 
 /// Marker the brain reads: this action was only allowed because the user consented (the consent is then used up).
 func consentMark(_ group: String) -> String { " [consent:\(group)]" }
+
+// MARK: - Key route guard (typing never lands in another app)
+
+/// Last line of defence for typing and key presses. The checks before every chunk ask macOS which app is in front,
+/// but between that check and the moment macOS delivers the key there are a few milliseconds – measured: in 2 of 4
+/// runs one 12-character chunk reached the app the user had just switched to. This tap sits where macOS has already
+/// decided which app gets a key event: while the assistant types for app X, every key-down of OURS that would go to
+/// another app is dropped right there, and the typing stops. The user's own keys always pass.
+/// The tap runs on an own thread (an active tap makes macOS wait for it – it must never wait for a busy main thread)
+/// and is switched on only while the assistant types.
+final class KeyRouteGuard {
+    private let lock = NSLock()
+    private var tap: CFMachPort?
+    private var allowed: pid_t = 0      // 0 = not typing: everything passes
+    private var droppedTo: pid_t = 0    // != 0: an event of ours was dropped (it would have gone to this app)
+
+    /// Switch on for keys meant for `pid`. Returns false if the tap is missing (no permission) – the checks before
+    /// every chunk still apply then.
+    @discardableResult
+    func begin(_ pid: pid_t?) -> Bool {
+        guard let pid = pid, pid > 0, let t = makeTap() else { return false }
+        lock.lock(); allowed = pid; droppedTo = 0; lock.unlock()
+        CGEvent.tapEnable(tap: t, enable: true)
+        return true
+    }
+
+    func end() {
+        lock.lock(); allowed = 0; let t = tap; let to = droppedTo; lock.unlock()
+        if let t = t { CGEvent.tapEnable(tap: t, enable: false) }
+        if to != 0 { Log.info("key route guard: dropped a key that would have gone to another app (pid \(to))") }
+    }
+
+    /// Did one of our key presses try to go to another app since `begin`?
+    var dropped: Bool { lock.lock(); defer { lock.unlock() }; return droppedTo != 0 }
+
+    fileprivate func filter(_ kind: CGEventType, _ e: CGEvent) -> Unmanaged<CGEvent>? {
+        if kind == .tapDisabledByTimeout || kind == .tapDisabledByUserInput {
+            lock.lock(); let on = allowed != 0; let t = tap; lock.unlock()
+            if on, let t = t { CGEvent.tapEnable(tap: t, enable: true) }
+            return Unmanaged.passUnretained(e)
+        }
+        guard kind == .keyDown, e.getIntegerValueField(.eventSourceUserData) == ownEventTag else { return Unmanaged.passUnretained(e) }
+        let target = pid_t(truncatingIfNeeded: e.getIntegerValueField(.eventTargetUnixProcessID))
+        lock.lock(); defer { lock.unlock() }
+        guard allowed != 0, target > 0, target != allowed else { return Unmanaged.passUnretained(e) }
+        droppedTo = target
+        return nil   // dropped: the key never reaches the other app (key-ups pass: they type nothing)
+    }
+
+    /// Creates the tap once, on its own thread with its own run loop.
+    private func makeTap() -> CFMachPort? {
+        lock.lock(); if let t = tap { lock.unlock(); return t }; lock.unlock()
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread { [self] in
+            let mask = CGEventMask(1) << CGEventMask(CGEventType.keyDown.rawValue)
+            let t = CGEvent.tapCreate(
+                tap: .cgAnnotatedSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask,
+                callback: { _, kind, event, info in
+                    guard let info = info else { return Unmanaged.passUnretained(event) }
+                    return Unmanaged<KeyRouteGuard>.fromOpaque(info).takeUnretainedValue().filter(kind, event)
+                },
+                userInfo: Unmanaged.passUnretained(self).toOpaque())
+            guard let t = t else { ready.signal(); return }
+            CGEvent.tapEnable(tap: t, enable: false)
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(nil, t, 0), .commonModes)
+            lock.lock(); tap = t; lock.unlock()
+            ready.signal()
+            CFRunLoopRun()
+        }
+        thread.name = "app.keyroute"
+        thread.start()
+        _ = ready.wait(timeout: .now() + 1)
+        lock.lock(); defer { lock.unlock() }
+        if tap == nil { Log.info("key route guard: no event tap (Accessibility missing?) – chunk checks only") }
+        return tap
+    }
+}
+
+let keyRoute = KeyRouteGuard()

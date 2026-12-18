@@ -41,6 +41,9 @@ just by asking the model nicely:
 - **Blocked sites.** Add sites in the settings; the app refuses to click or type there.
 - **You are always faster.** Click or press any key yourself and it stops at once. Esc twice stops everything.
   The right ⌥ key stops and sends it to sleep.
+- **Typing stays in its app.** Text and keys go only to the app whose field it clicked. Switch to another app –
+  even in the middle of a word – and it stops; a last line of defence drops any of its keys that macOS would deliver
+  to the other app, so nothing lands in yours.
 - **No Return in terminals** (in any form, also in VS Code's terminal), no Spotlight/app-switcher shortcuts, and
   dangerous key chords (lock screen, log out, force quit) are refused. It never opens local network addresses.
 

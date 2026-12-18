@@ -303,6 +303,33 @@ try:
                 check("second mouse: typing stops when another app comes to the front", out.get("ok") == "0"
                       and "another app" in out.get("text", "") and 0 < typed < 4000 and leaked == "",
                       f"{out.get('text')} · typed {typed} · other window got {leaked!r}")
+
+                # the user switches apps BETWEEN the click into the field and the typing: the text must not go
+                # into the app that is now in front (it belongs to the field that was clicked)
+                other = subprocess.Popen([str(other_bin)], stdout=subprocess.PIPE, text=True)
+                other.stdout.readline()        # READY
+                bring_front(pid)
+                if front_pid() == pid:
+                    page.evaluate("field.value=''")
+                    x, y = centre("#field")
+                    out = {}
+                    th = threading.Thread(target=lambda: out.update(act(
+                        [{"op": "click", "x": x, "y": y, "line": "click field"},
+                         {"op": "wait", "ms": 1500, "line": "wait 1500"},
+                         {"op": "type", "text": "hello", "line": 'type "hello"'}], timeout=20)))
+                    th.start(); time.sleep(0.7)
+                    other.send_signal(__import__("signal").SIGUSR1)
+                    th.join(20)
+                    time.sleep(0.3)
+                    other.terminate()
+                    rest = other.communicate(timeout=5)[0]
+                    leaked = next((l[6:] for l in rest.splitlines() if l.startswith("FIELD:")), "?")
+                    typed = page.evaluate("field.value")
+                    check("second mouse: app switch between click and typing -> nothing typed anywhere",
+                          out.get("ok") == "0" and "another app" in out.get("text", "") and typed == "" and leaked == "",
+                          f"{out.get('text')} · page field {typed!r} · other window got {leaked!r}")
+                else:
+                    other.terminate()
             else:
                 other.terminate()
             bring_front(pid)
@@ -416,5 +443,5 @@ try:
         b.close()
 finally:
     app.close()
-print("\n".join("   " + z for z in app.log if z.startswith("[app] act") or "screenshot" in z or "draw" in z or "type_text" in z))
+print("\n".join("   " + z for z in app.log if z.startswith("[app] act") or "screenshot" in z or "draw" in z or "type_text" in z or "key route" in z))
 sys.exit(summary())

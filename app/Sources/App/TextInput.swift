@@ -20,6 +20,11 @@ final class TextInput {
 
     func cancel() { lock.lock(); generation += 1; lock.unlock() }
 
+    /// The app whose field/window the assistant last clicked or focused (only touched on `queue`). Typing and keys go
+    /// ONLY there: if the user brings another app to the front in between, we stop instead of typing into their app
+    /// (measured: without this, text clicked into one app landed in the app the user switched to).
+    var targetPid: pid_t?
+
     /// A spot in the screenshot (pixels) + the screenshot's size
     struct Spot { let x: Double; let y: Double; let w: Double; let h: Double }
 
@@ -35,6 +40,7 @@ final class TextInput {
             self.queue.async {
                 var (ok, info) = (true, "")
                 if gen != self.currentGeneration { (ok, info) = (false, tr("Cancelled.", "Abgebrochen.")) }
+                self.targetPid = nil
                 if ok, let k = click { (ok, info) = self.clickIntoField(k) }
                 if ok { (ok, info) = self.typeNow(text: text, enter: enter, gen: gen, allowSubmit: allowSubmit) }
                 Log.info("type_text \(text.count) chars -> \(ok ? "ok" : "NO") · \(info)")
@@ -50,6 +56,7 @@ final class TextInput {
             self.queue.async {
                 var (ok, info) = (true, "")
                 if gen != self.currentGeneration { (ok, info) = (false, tr("Cancelled.", "Abgebrochen.")) }
+                self.targetPid = nil
                 if ok, let k = click { (ok, info) = self.clickIntoField(k) }
                 if ok { (ok, info) = self.pressInField(sequence: sequence, gen: gen, allowSubmit: allowSubmit) }
                 Log.info("keys \(sequence.prefix(40)) -> \(ok ? "ok" : "NO") · \(info)")
@@ -346,6 +353,7 @@ final class TextInput {
         // otherwise land in the middle of existing text)
         if let f = focus(), let e = f.field.element, CFEqual(e, target),
            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+            targetPid = pid
             return (true, "")
         }
         // second mouse: focus the field through Accessibility (the pointer stays with the user); real click as fallback
@@ -353,6 +361,7 @@ final class TextInput {
         secondMouse.clickRing()
         if secondMouse.enabled, hands.focusWithoutMouse(target, pid: pid) {
             moveCaretToEnd(target)
+            targetPid = pid
             Log.info("focused a field in “\(name)” (without the mouse)")
             return (true, "")
         }
@@ -368,6 +377,7 @@ final class TextInput {
         CGAssociateMouseAndMouseCursorPosition(1)
         usleep(150_000)
         moveCaretToEnd(target)       // the click puts the cursor somewhere in the middle
+        targetPid = pid
         Log.info("clicked into a field in “\(name)” at \(Int(p.x)),\(Int(p.y))")
         return (true, "")
     }
@@ -459,10 +469,16 @@ final class TextInput {
             }
             usleep(8000)
         }
-        let targetApp = TextInput.frontPid()
+        let targetApp = targetPid ?? TextInput.frontPid()
+        if TextInput.frontPid() != targetApp { return (false, TextInput.otherAppInFront) }
+        keyRoute.begin(targetApp)
+        defer { keyRoute.end() }
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         for (i, line) in lines.enumerated() {
-            if i > 0 { key(CGKeyCode(kVK_Return), .maskShift) }   // line break without submitting chats
+            if i > 0 {   // line break without submitting chats
+                if keyRoute.dropped || TextInput.frontPid() != targetApp { return (false, TextInput.otherAppInFront) }
+                key(CGKeyCode(kVK_Return), .maskShift)
+            }
             var units = Array(line.utf16)
             while !units.isEmpty {
                 // at most 12 UTF-16 units per event; never split a surrogate pair (emoji)
@@ -474,7 +490,7 @@ final class TextInput {
                     return (false, tr("A password field opened while typing – cancelled.", "Mitten im Tippen ging ein Passwortfeld auf – abgebrochen."))
                 }
                 if gen != currentGeneration { return (false, hands.cancelReason) }
-                if TextInput.frontPid() != targetApp { return (false, TextInput.otherAppInFront) }
+                if keyRoute.dropped || TextInput.frontPid() != targetApp { return (false, TextInput.otherAppInFront) }
                 for down in [true, false] {
                     let e = CGEvent(keyboardEventSource: ownEventSource, virtualKey: 0, keyDown: down)
                     e?.flags = []
@@ -485,6 +501,7 @@ final class TextInput {
             }
         }
         let check = text.isEmpty ? nil : arrived(f.field, before: before, text: text)
+        if keyRoute.dropped { return (false, TextInput.otherAppInFront) }   // the last chunk tried to go elsewhere
         if check == false {
             return (false, tr("Typed, but nothing arrived in the active field of \(where_)" + (enter ? " (so nothing was submitted)" : "")
                               + ". Click into the right field and try again.",
@@ -492,7 +509,20 @@ final class TextInput {
                               + ". Ins richtige Feld klicken und nochmal versuchen."))
         }
         if gen != currentGeneration { return (false, hands.cancelReason) }
-        if enter { usleep(30000); key(CGKeyCode(kVK_Return)) }
+        if enter {
+            usleep(30000)
+            // the user may have switched apps right after the last letter: Return there could send THEIR message
+            if keyRoute.dropped || TextInput.frontPid() != targetApp {
+                return (false, tr("Typed, but NOT submitted: another app came to the front.",
+                                  "Getippt, aber NICHT abgeschickt: Eine andere App ist nach vorne gekommen."))
+            }
+            key(CGKeyCode(kVK_Return))
+            usleep(20000)
+            if keyRoute.dropped {
+                return (false, tr("Typed, but NOT submitted: another app came to the front.",
+                                  "Getippt, aber NICHT abgeschickt: Eine andere App ist nach vorne gekommen."))
+            }
+        }
         let mark = usedConsent ? consentMark("submit") : ""
         if check == true {
             return (true, tr("Typed into \(where_) – now in the field." + (enter ? " Submitted." : ""),
@@ -632,12 +662,15 @@ extension TextInput {
             if !rule.ok { return (false, ReturnPolicy.refusal) }
             usedConsent = rule.usedConsent
         }
-        let targetApp = TextInput.frontPid()
+        let targetApp = targetPid ?? TextInput.frontPid()
+        if TextInput.frontPid() != targetApp { return (false, TextInput.otherAppInFront) }
+        keyRoute.begin(targetApp)
+        defer { keyRoute.end() }
         for (code, flags, times, _) in steps {
             for _ in 0..<times {
                 if IsSecureEventInputEnabled() { return (false, tr("A password field opened – cancelled.", "Ein Passwortfeld ging auf – abgebrochen.")) }
                 if gen != currentGeneration { return (false, hands.cancelReason) }
-                if TextInput.frontPid() != targetApp { return (false, TextInput.otherAppInFront) }
+                if keyRoute.dropped || TextInput.frontPid() != targetApp { return (false, TextInput.otherAppInFront) }
                 for down in [true, false] {
                     let e = CGEvent(keyboardEventSource: ownEventSource, virtualKey: code, keyDown: down)
                     e?.flags = flags
@@ -649,6 +682,7 @@ extension TextInput {
         }
         // report what is in the field now (so the brain can check whether e.g. deleting worked)
         usleep(150_000)
+        if keyRoute.dropped { return (false, TextInput.otherAppInFront) }
         let name = steps.map { $0.3 + ($0.2 > 1 ? "×\($0.2)" : "") }.joined(separator: " ")
         let mark = usedConsent ? consentMark("submit") : ""
         if !f.terminal, let e = f.field.element, let v = attr(e, kAXValueAttribute) as? String {
