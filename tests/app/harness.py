@@ -31,7 +31,9 @@ class App:
         self.sock = str(self.tmp / "b.sock")
         subprocess.run(["defaults", "delete", SUITE], capture_output=True)
         for k, v in (defaults or {}).items():
-            if isinstance(v, list):
+            if isinstance(v, bool):
+                subprocess.run(["defaults", "write", SUITE, k, "-bool", "true" if v else "false"], check=True)
+            elif isinstance(v, list):
                 subprocess.run(["defaults", "write", SUITE, k, "-array", *v], check=True)
             else:
                 subprocess.run(["defaults", "write", SUITE, k, str(v)], check=True)

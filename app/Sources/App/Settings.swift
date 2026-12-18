@@ -54,6 +54,11 @@ enum Settings {
         get { double("glowPulse", 1) }
         set { store.set(newValue, forKey: "glowPulse") }
     }
+    /// Second mouse: act without the user's real mouse (own visible pointer). Off = classic real-mouse clicks.
+    static var secondMouse: Bool {
+        get { bool("secondMouse", true) }
+        set { store.set(newValue, forKey: "secondMouse") }
+    }
     static var blockedSites: [String] {
         get { store.stringArray(forKey: "blockedSites") ?? [] }
         set { store.set(newValue, forKey: "blockedSites") }

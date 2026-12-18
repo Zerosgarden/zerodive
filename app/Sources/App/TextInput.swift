@@ -348,6 +348,14 @@ final class TextInput {
            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
             return (true, "")
         }
+        // second mouse: focus the field through Accessibility (the pointer stays with the user); real click as fallback
+        secondMouse.glide(to: p)
+        secondMouse.clickRing()
+        if secondMouse.enabled, hands.focusWithoutMouse(target, pid: pid) {
+            moveCaretToEnd(target)
+            Log.info("focused a field in “\(name)” (without the mouse)")
+            return (true, "")
+        }
         let mouse = CGEvent(source: nil)?.location ?? p
         for kind in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
             let e = CGEvent(mouseEventSource: ownEventSource, mouseType: kind, mouseCursorPosition: p, mouseButton: .left)
@@ -359,15 +367,41 @@ final class TextInput {
         CGWarpMouseCursorPosition(mouse)            // mouse back where it was
         CGAssociateMouseAndMouseCursorPosition(1)
         usleep(150_000)
-        // cursor to the end of the existing text (the click puts it somewhere in the middle)
-        if let v = attr(target, kAXValueAttribute) as? String, !v.isEmpty {
-            var range = CFRange(location: (v as NSString).length, length: 0)
-            if let value = AXValueCreate(.cfRange, &range) {
-                AXUIElementSetAttributeValue(target, kAXSelectedTextRangeAttribute as CFString, value)
-            }
-        }
+        moveCaretToEnd(target)       // the click puts the cursor somewhere in the middle
         Log.info("clicked into a field in “\(name)” at \(Int(p.x)),\(Int(p.y))")
         return (true, "")
+    }
+
+    /// Cursor to the end of the existing text.
+    func moveCaretToEnd(_ field: AXUIElement) {
+        if let v = attr(field, kAXValueAttribute) as? String, !v.isEmpty {
+            var range = CFRange(location: (v as NSString).length, length: 0)
+            if let value = AXValueCreate(.cfRange, &range) {
+                AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, value)
+            }
+        }
+    }
+
+    /// The app that receives keystrokes right now. NSWorkspace.frontmostApplication lags behind an app switch
+    /// (measured: one more 12-character chunk reached the new app) – the system-wide Accessibility answer is
+    /// immediate; NSWorkspace only as fallback.
+    static func frontPid() -> pid_t? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.2)
+        var raw: CFTypeRef?
+        if AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &raw) == .success,
+           let r = raw, CFGetTypeID(r) == AXUIElementGetTypeID() {
+            var pid: pid_t = 0
+            if AXUIElementGetPid(r as! AXUIElement, &pid) == .success, pid > 0 { return pid }
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier
+    }
+
+    /// The user brought another app to the front while the assistant typed/pressed keys (they can use their mouse
+    /// meanwhile) -> stop, so nothing lands in the wrong app.
+    static var otherAppInFront: String {
+        tr("cancelled – another app came to the front (the user clicked somewhere else). Nothing more typed.",
+           "abgebrochen – eine andere App ist nach vorne gekommen (du hast woanders hingeklickt). Nichts mehr getippt.")
     }
 
     static let noAccessibility = { tr("I am missing the macOS permission “Accessibility” to type. System Settings → Privacy "
@@ -425,6 +459,7 @@ final class TextInput {
             }
             usleep(8000)
         }
+        let targetApp = TextInput.frontPid()
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         for (i, line) in lines.enumerated() {
             if i > 0 { key(CGKeyCode(kVK_Return), .maskShift) }   // line break without submitting chats
@@ -439,6 +474,7 @@ final class TextInput {
                     return (false, tr("A password field opened while typing – cancelled.", "Mitten im Tippen ging ein Passwortfeld auf – abgebrochen."))
                 }
                 if gen != currentGeneration { return (false, hands.cancelReason) }
+                if TextInput.frontPid() != targetApp { return (false, TextInput.otherAppInFront) }
                 for down in [true, false] {
                     let e = CGEvent(keyboardEventSource: ownEventSource, virtualKey: 0, keyDown: down)
                     e?.flags = []
@@ -596,10 +632,12 @@ extension TextInput {
             if !rule.ok { return (false, ReturnPolicy.refusal) }
             usedConsent = rule.usedConsent
         }
+        let targetApp = TextInput.frontPid()
         for (code, flags, times, _) in steps {
             for _ in 0..<times {
                 if IsSecureEventInputEnabled() { return (false, tr("A password field opened – cancelled.", "Ein Passwortfeld ging auf – abgebrochen.")) }
                 if gen != currentGeneration { return (false, hands.cancelReason) }
+                if TextInput.frontPid() != targetApp { return (false, TextInput.otherAppInFront) }
                 for down in [true, false] {
                     let e = CGEvent(keyboardEventSource: ownEventSource, virtualKey: code, keyDown: down)
                     e?.flags = flags

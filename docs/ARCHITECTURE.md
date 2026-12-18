@@ -61,6 +61,26 @@ if the sentence contains a negation).
 * typed text loses control characters (a lone `\r`, U+2028/2029/0085, bidi overrides);
 * no password fields / Secure Input; nothing is clicked without the Accessibility permission.
 
+### How clicks are executed (second mouse)
+
+With the setting `secondMouse` (default on) the app shows its own orange pointer (an overlay, click-through, hidden
+from screenshots) that glides to each target, and acts without the user's pointer, so the user can keep using it:
+
+| step | how | real pointer |
+|---|---|---|
+| left click on a button, link, checkbox, menu item, tab … (or a small clickable `AXGroup`) | `AXPress` on that element or its nearest pressable ancestor | stays |
+| left click on a text field / `type_text` with `click` | the field's app is brought to the front, `AXFocused = true`, caret to the end | stays |
+| right click | `AXShowMenu` where offered | stays |
+| scroll | scroll event posted to the session tap with a location | stays |
+| typing / keys | keyboard events; before every chunk the app checks (system-wide Accessibility, immediate) that the target app is still in front – if the user switched apps, it stops | stays |
+| double click / right click on non-buttons, empty areas, drag, hover | real mouse events | moved for the step, put back right after it |
+
+Measured on macOS 26: per-process events (`CGEvent.postToPid`, the classic "background" trick) do not reach Chrome
+at all; `AXPress` and AX focus do; session-tap scrolls with a location leave the pointer alone, session-tap clicks do
+not. The safety checks run on the element under the click point and its ancestors before any of these paths, so the
+pressed ancestor is covered. While the second mouse is on, only the user's key presses stop acting (their mouse is
+theirs); with it off, the user's clicks stop acting too and every click uses the real mouse.
+
 ### app → brain: HTTP GET `http://127.0.0.1:$APP_PORT/<path>` with header `X-App-Token: $APP_TOKEN`
 
 | path | meaning |

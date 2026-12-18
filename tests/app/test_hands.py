@@ -5,7 +5,11 @@ Esc Esc only while busy, drawing (hidden from the app's own screenshot).
 Everything happens in an own Chromium test window; before every action the test checks that it is in front.
 Needs: Playwright with Chromium, pyobjc-framework-Quartz, the permissions Accessibility + Screen Recording +
 Input Monitoring for the program that runs the test.
-Run:  python tests/app/test_hands.py [--share]   (--share: drawings visible to screencapture, saved to build/previews)
+Second mouse (default): clicks on buttons/links/fields happen through Accessibility and the real pointer never moves;
+the user may move and click their own mouse meanwhile; typing stops when another app comes to the front.
+Run:  python tests/app/test_hands.py [--share] [--classic]
+      --share:   drawings/pointer visible to screencapture, saved to build/previews
+      --classic: second mouse off (every click with the real mouse, pointer returned afterwards)
 """
 import json
 import os
@@ -37,7 +41,7 @@ PAGE = """<!doctype html><meta charset=utf-8><title>Hands Test</title>
 <span id=dbl style="padding:8px;background:#eee">Double-click here</span>
 <span id=right style="padding:8px;background:#ddf">Right-click here</span>
 <button id=buyfr style="font-size:18px">Acheter</button>
-<button id=buyjp style="font-size:18px">今すぐ購入</button><br><br>
+<button id=buyjp style="font-size:18px">今すぐ購入</button> <a id=lnk href="#x" style="font-size:18px">Link</a><br><br>
 <input id=field style="width:300px;font-size:18px" placeholder="Search">
 <textarea id=ta style="width:300px;height:40px"></textarea>
 <div id=dragA style="display:inline-block;width:60px;height:30px;background:#fc8">A</div>
@@ -45,7 +49,8 @@ PAGE = """<!doctype html><meta charset=utf-8><title>Hands Test</title>
 <button id=trash aria-label="Delete" style="width:70px;height:30px;margin-left:40px">Delete</button>
 </div>
 <script>
-window.z={next:0,buy:0,send:0,dbl:0,right:0,enterField:0,enterTa:0,down:null,up:null,buyfr:0,buyjp:0};
+window.z={next:0,buy:0,send:0,dbl:0,right:0,enterField:0,enterTa:0,down:null,up:null,buyfr:0,buyjp:0,lnk:0};
+lnk.onclick=e=>{z.lnk++;e.preventDefault()};
 buyfr.onclick=()=>z.buyfr++; buyjp.onclick=()=>z.buyjp++;
 next.onclick=()=>z.next++; buy.onclick=()=>z.buy++; send.onclick=()=>z.send++;
 dbl.ondblclick=()=>z.dbl++; right.oncontextmenu=(e)=>{z.right++;e.preventDefault()};
@@ -78,7 +83,10 @@ def bring_front(pid):
 
 
 share = "--share" in sys.argv
-app = App(extra_args=["--share"] if share else [], defaults={"language": "en-US"})
+classic = "--classic" in sys.argv
+WITHOUT = "without your mouse"
+app = App(extra_args=["--share"] if share else [], defaults={"language": "en-US", "secondMouse": not classic})
+print(f"mode: {'classic (real mouse)' if classic else 'second mouse'}", flush=True)
 try:
     with sync_playwright() as p:
         b = p.chromium.launch(headless=False, args=["--window-position=90,90", "--window-size=900,640"])
@@ -118,8 +126,29 @@ try:
         r = act([{"op": "click", "x": x, "y": y, "line": "click next"}]); time.sleep(0.2)
         check("click on Next (first click already sees the button name)", r.get("ok") == "1" and z()["next"] == 1 and "Next" in r.get("text", ""), r.get("text"))
         mouse = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
-        check("mouse returns", abs(mouse.x - mouse_before.x) < 2 and abs(mouse.y - mouse_before.y) < 2,
-              f"{mouse_before.x:.0f},{mouse_before.y:.0f} -> {mouse.x:.0f},{mouse.y:.0f}")
+        check("mouse returns" if classic else "real pointer did not move", abs(mouse.x - mouse_before.x) < 2
+              and abs(mouse.y - mouse_before.y) < 2, f"{mouse_before.x:.0f},{mouse_before.y:.0f} -> {mouse.x:.0f},{mouse.y:.0f}")
+        if classic:
+            check("classic: no second-mouse wording", WITHOUT not in r.get("text", ""), r.get("text"))
+        else:
+            check("second mouse: button pressed without the mouse", WITHOUT in r.get("text", ""), r.get("text"))
+
+        def pointer():
+            m = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+            return (round(m.x), round(m.y))
+
+        if not classic:
+            for sel, key, what in (("#lnk", "lnk", "link"), ("#field", None, "field")):
+                before_ptr = pointer()
+                x, y = centre(sel)
+                r = act([{"op": "click", "x": x, "y": y, "line": f"click {sel}"}]); time.sleep(0.2)
+                moved = pointer() != before_ptr
+                ok = r.get("ok") == "1" and WITHOUT in r.get("text", "") and not moved
+                if key:
+                    ok = ok and z()[key] == 1
+                else:
+                    ok = ok and page.evaluate("document.activeElement.id") == "field"
+                check(f"second mouse: {what} without the mouse, pointer still", ok, f"{r.get('text')} moved={moved}")
 
         x, y = centre("#buy")
         r = act([{"op": "click", "x": x, "y": y, "line": "click buy"}]); time.sleep(0.2)
@@ -144,6 +173,8 @@ try:
         x, y = centre("#right")
         r = act([{"op": "click", "x": x, "y": y, "button": "right", "line": "rightclick"}]); time.sleep(0.2)
         check("right click", r.get("ok") == "1" and z()["right"] == 1, r.get("text"))
+        if not classic:
+            check("second mouse: right click via AXShowMenu", WITHOUT in r.get("text", ""), r.get("text"))
 
         x, y = centre("#field")
         r = act([{"op": "click", "x": x, "y": y, "line": "click field"}, {"op": "type", "text": "hello world", "line": 'type "hello world"'}])
@@ -158,6 +189,9 @@ try:
         x, y = centre("#ta")
         r = act([{"op": "click", "x": x, "y": y, "line": "click ta"}, {"op": "key", "keys": "return", "line": "press return"}]); time.sleep(0.2)
         check("Return in a text area without consent refused", r.get("ok") == "0" and z()["enterTa"] == 0, r.get("text"))
+        if not classic:
+            check("second mouse: text area focused via Accessibility", WITHOUT in r.get("text", "")
+                  and page.evaluate("document.activeElement.id") == "ta", r.get("text"))
         r = act([{"op": "key", "keys": "return", "line": "press return"}], rules=RULES_SEND_OK); time.sleep(0.2)
         check("Return in a text area with allow_submit, marked [consent:submit]", r.get("ok") == "1" and z()["enterTa"] == 1
               and "[consent:submit]" in r.get("text", ""), r.get("text"))
@@ -224,6 +258,55 @@ try:
         app.send({"type": "blocklist", "sites": []})
         page.evaluate("document.title='Hands Test'"); time.sleep(0.3)
 
+        if not classic:
+            # the user moves + clicks their own mouse during a batch: the assistant keeps going, the pointer stays put
+            x, y = centre("#next")
+            before_next = z()["next"]
+            ex, ey = centre("#dragB")
+            spot = (area.origin.x + ex * area.size.width / W, area.origin.y + (ey + 250) * area.size.height / H)  # empty page area
+            out = {}
+            th = threading.Thread(target=lambda: out.update(act([{"op": "wait", "ms": 900, "line": "wait 900"},
+                                                                 {"op": "click", "x": x, "y": y, "line": "click next"}])))
+            th.start(); time.sleep(0.3)
+            Quartz.CGWarpMouseCursorPosition(spot)
+            for t in (Quartz.kCGEventMouseMoved, Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, Quartz.CGEventCreateMouseEvent(None, t, spot, Quartz.kCGMouseButtonLeft))
+                time.sleep(0.03)
+            th.join(8)
+            m = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+            check("second mouse: user clicks meanwhile, assistant still clicks", out.get("ok") == "1"
+                  and z()["next"] == before_next + 1, out.get("text"))
+            check("second mouse: the pointer stays where the user put it", abs(m.x - spot[0]) < 2 and abs(m.y - spot[1]) < 2,
+                  f"{m.x:.0f},{m.y:.0f} vs {spot[0]:.0f},{spot[1]:.0f}")
+
+            # another app comes to the front while typing -> typing stops, nothing lands in the other app
+            other_bin = Path("/tmp") / "apptest-other-window"
+            subprocess.run(["swiftc", "-O", str(Path(__file__).resolve().parent / "other_window.swift"), "-o", str(other_bin)],
+                           check=True, capture_output=True)
+            other = subprocess.Popen([str(other_bin)], stdout=subprocess.PIPE, text=True)
+            other.stdout.readline()            # READY
+            bring_front(pid)
+            if front_pid() == pid:
+                page.evaluate("field.value=''")
+                x, y = centre("#field")
+                out = {}
+                th = threading.Thread(target=lambda: out.update(app.request(
+                    {"type": "type_text", "text": "x" * 4000, "enter": False, "click": [x, y, W, H]}, timeout=30)))
+                th.start(); time.sleep(0.5)
+                other.send_signal(__import__("signal").SIGUSR1)
+                th.join(30)
+                time.sleep(0.3)
+                other.terminate()
+                rest = other.communicate(timeout=5)[0]
+                leaked = next((l[6:] for l in rest.splitlines() if l.startswith("FIELD:")), "?")
+                typed = len(page.evaluate("field.value"))
+                check("second mouse: typing stops when another app comes to the front", out.get("ok") == "0"
+                      and "another app" in out.get("text", "") and 0 < typed < 4000 and leaked == "",
+                      f"{out.get('text')} · typed {typed} · other window got {leaked!r}")
+            else:
+                other.terminate()
+            bring_front(pid)
+
         # cancel and real user input abort acting
         t0 = time.time()
         out = {}
@@ -240,6 +323,18 @@ try:
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, Quartz.CGEventCreateKeyboardEvent(None, 80, down))
         th.join(6)
         check("user's own key press stops acting", out.get("ok") == "0" and "user" in out.get("text", ""), f"{time.time() - t0:.1f}s · {out.get('text')}")
+        if classic:
+            # classic mode: the user's own CLICK also stops acting
+            out = {}
+            th = threading.Thread(target=lambda: out.update(act([{"op": "wait", "ms": 4000, "line": "wait 4000"}])))
+            th.start(); time.sleep(0.5)
+            ex, ey = centre("#dragB")      # an empty spot inside the test page (never click outside it)
+            here = (area.origin.x + ex * area.size.width / W, area.origin.y + (ey + 250) * area.size.height / H)
+            Quartz.CGWarpMouseCursorPosition(here)
+            for t in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, Quartz.CGEventCreateMouseEvent(None, t, here, Quartz.kCGMouseButtonLeft))
+            th.join(6)
+            check("classic: user's own click stops acting", out.get("ok") == "0", out.get("text"))
 
         # Esc Esc -> /app/stop only while busy (the test window is in front, Esc is harmless there)
         def esc():
@@ -281,6 +376,10 @@ try:
             os.unlink(i2["path"])
         if share:
             subprocess.run(["screencapture", "-x", str(ROOT / "build/previews/drawing.png")])
+            if not classic:     # the orange pointer stays ~1.6 s after a click
+                x2, y2 = centre("#next")
+                act([{"op": "click", "x": x2, "y": y2, "line": "click next"}])
+                subprocess.run(["screencapture", "-x", str(ROOT / "build/previews/second_mouse.png")])
         r = app.request({"type": "draw", "w": W, "h": H, "shapes": []})
         check("clear drawings", r.get("ok") == "1", r.get("text"))
 

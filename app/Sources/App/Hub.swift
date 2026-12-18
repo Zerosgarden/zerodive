@@ -28,6 +28,7 @@ final class HubModel: ObservableObject {
     @Published var motion = Settings.motion
     @Published var pulse = Settings.pulse
     @Published var caption = Settings.captionOn
+    @Published var secondMouse = Settings.secondMouse
     @Published var reachable = true
 }
 
@@ -285,6 +286,10 @@ struct HubView: View {
                             symbol: "hand.point.up.left.fill", on: m.handsOn) {
                     actions.toggle("hands", !m.handsOn)
                 }
+                RoundSwitch(title: tr("Second mouse", "Zweite Maus"), symbol: "cursorarrow.rays", on: m.secondMouse,
+                            enabled: m.handsOn) {
+                    actions.toggle("secondMouse", !m.secondMouse)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.top, 14)
@@ -371,6 +376,7 @@ final class Hub: NSObject, NSWindowDelegate {
         if let p = panel { p.makeKeyAndOrderFront(nil); return }
         m.glow = Settings.glowOn
         m.caption = Settings.captionOn
+        m.secondMouse = Settings.secondMouse
         m.brightness = Settings.brightness
         m.motion = Settings.motion
         m.pulse = Settings.pulse
@@ -502,6 +508,10 @@ final class Hub: NSObject, NSWindowDelegate {
             Settings.captionOn = value
             m.caption = value
             controller.displaySettingsChanged()
+        case "secondMouse":
+            Settings.secondMouse = value
+            m.secondMouse = value
+            if !value { secondMouse.hideNow() }
         default:   // voice, hands live in the brain
             if name == "voice" { m.voice = value; voiceSwitched = Date() }
             if name == "hands" { m.handsOn = value; handsSwitched = Date() }

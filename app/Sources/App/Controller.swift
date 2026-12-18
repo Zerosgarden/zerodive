@@ -101,6 +101,7 @@ final class Controller: NSObject {
         case "cancel":
             textInput.cancel()
             drawing.remove(fast: false)
+            secondMouse.hideNow()
         default:
             Log.info("unknown message from the brain: \(m["type"] ?? "?")")
         }

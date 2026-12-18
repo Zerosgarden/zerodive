@@ -13,13 +13,17 @@ something is, and it does it with your real mouse and keyboard while a soft oran
 - **Sees and uses your screen.** "Open YouTube and search for lo-fi", "click Next", "write *see you at 8* into the
   chat", "scroll down", "close this tab". It takes a screenshot only when it needs one and acts with real clicks and
   keystrokes.
+- **A second mouse.** It has its own orange pointer that glides to whatever it clicks – your mouse stays yours, keep
+  using it while it works. Buttons, links and text fields are operated through Accessibility; only dragging, hovering
+  and double clicks on non-buttons borrow your real mouse for a moment and put it back at once. Switch it off in the
+  settings or the hub to use the real mouse for every click.
 - **Guide mode.** "Show me where the export button is" draws a circle, arrow or label on the screen and never clicks.
 - **Instant commands without the AI** (German and English): scroll, next/previous tab, new tab, back, reload, zoom,
   volume, pause, "open Safari", "what time is it".
 - **Glow + caption.** An orange glow around the screen shows listening, thinking, working and speaking; a small pill
   shows what you said and what it answers. Both are invisible to screenshots.
-- **Hub (⌥⌥⌥).** Type instead of speaking, see the conversation, switch voice / glow / caption / hands on or off,
-  tune the glow.
+- **Hub (⌥⌥⌥).** Type instead of speaking, see the conversation, switch voice / glow / caption / hands / second
+  mouse on or off, tune the glow.
 - **Many languages.** Pick your language in the setup; the on-device speech model downloads by itself. Natural
   online voices (Microsoft Edge TTS, no account needed) or the built-in macOS voice offline.
 
@@ -104,7 +108,8 @@ Not affiliated with Anthropic, Apple or Microsoft.
 ## Kurz auf Deutsch
 
 Ein Sprachassistent für den Mac: rechte ⌥-Taste antippen und reden. Er antwortet mit Stimme, sieht auf Wunsch den
-Bildschirm und klickt, tippt und scrollt für dich – mit orangenem Leuchtrand, damit du siehst, was er tut. Kaufen
+Bildschirm und klickt, tippt und scrollt für dich – mit orangenem Leuchtrand und einem eigenen orangen Zeiger
+(„zweite Maus“), deine Maus kannst du währenddessen weiter benutzen. Kaufen
 und Bezahlen nie, Senden/Löschen/Anmelden nur, wenn du es selbst sagst. Spracherkennung läuft auf deinem Mac.
 Installation: DMG laden, App in *Programme* ziehen, beim ersten Mal Rechtsklick → *Öffnen*, Einrichtung folgen
 (Sprache, Anthropic-API-Schlüssel, vier Mac-Erlaubnisse).

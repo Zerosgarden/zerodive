@@ -1,7 +1,8 @@
 // Hands: screenshot, act (click/move/drag/scroll/keys/type/wait) and the guide overlay — only on request.
 //
-// Coordinates are pixels in the last screenshot (w × h). Clicks are real mouse clicks (they set keyboard focus
-// like a user would), the mouse jumps back afterwards. Safety: the brain sends word lists (rules.never = never click,
+// Coordinates are pixels in the last screenshot (w × h). With the second mouse (default, SecondMouse.swift) clicks go
+// through Accessibility and never move the user's pointer; only what Accessibility cannot do uses the real mouse for a
+// moment. Classic mode: real mouse clicks, the mouse jumps back afterwards. Safety: the brain sends word lists (rules.never = never click,
 // rules.needs_consent = only if the user said so in their own sentence, rules.consented = what the user allowed,
 // rules.blocked = blocked sites); the app reads via Accessibility what is under the click point (and under the drop
 // point of a drag) and refuses BEFORE clicking, re-checks right before the click, never acts on payment/checkout
@@ -167,7 +168,7 @@ final class Hands {
     private var _byUser = false
     var active: Bool { lock.lock(); defer { lock.unlock() }; return _active }
 
-    /// Event tap: the user clicked/typed while the assistant acts -> stop at once.
+    /// Event tap: the user typed (classic mode: also clicked) while the assistant acts -> stop at once.
     func interruptedByUser() {
         lock.lock(); let was = _active; if was { _byUser = true }; lock.unlock()
         if was { textInput.cancel() }
@@ -218,11 +219,13 @@ final class Hands {
                 break
             }
         }
-        if mouseBack, let m = mouseBefore {
+        // classic mode only: with the second mouse the user may be moving their own mouse right now – never yank it
+        if mouseBack, !secondMouse.enabled, let m = mouseBefore {
             usleep(60_000)
             CGWarpMouseCursorPosition(m)               // mouse back where the user had it
             CGAssociateMouseAndMouseCursorPosition(1)
         }
+        secondMouse.hideLater()
         return (ok, lines.joined(separator: "\n"))
     }
 
@@ -386,12 +389,21 @@ final class Hands {
             if let reason = first.refusal { return (false, "\(line): " + tr("NOT done. ", "NICHT ausgeführt. ") + reason) }
             var consent = first.consent
             if !t.resolved { Log.info("\(op) at \(Int(p.x)),\(Int(p.y)): element unresolved (canvas/game?) – allowed") }
+            // second mouse: a step that needed the real mouse puts it back at once (where the user had it just now)
+            let realBefore = CGEvent(source: nil)?.location
+            func realMouseBack() {
+                guard secondMouse.enabled, let m = realBefore else { return }
+                usleep(40_000)
+                CGWarpMouseCursorPosition(m)
+                CGAssociateMouseAndMouseCursorPosition(1)
+            }
             if op == "drag" {
                 guard let p2 = spot("x2", "y2") else { return (false, "\(line): " + tr("The end point is not in the picture.", "Das Ziel liegt nicht im Bild.")) }
                 // the drop target counts too (dragging onto “Trash”, “Delete”, a pay button …)
                 let drop = check(target(at: p2), rules)
                 if let reason = drop.refusal { return (false, "\(line): " + tr("NOT done (drop target). ", "NICHT ausgeführt (Ziel). ") + reason) }
                 consent = consent ?? drop.consent
+                secondMouse.glide(to: p)
                 post(.mouseMoved, p); usleep(20_000)
                 post(.leftMouseDown, p); usleep(60_000)
                 for i in 1...8 {
@@ -399,23 +411,36 @@ final class Hands {
                     post(.leftMouseDragged, CGPoint(x: p.x + (p2.x - p.x) * k, y: p.y + (p2.y - p.y) * k)); usleep(14_000)
                 }
                 post(.leftMouseUp, p2); usleep(80_000)
-                return (true, "\(line): ok, " + tr("dragged from ", "gezogen von ") + t.short + (consent.map(consentMark) ?? ""))
+                realMouseBack()
+                secondMouse.glide(to: p2)
+                return (true, "\(line): ok, " + tr("dragged from ", "gezogen von ") + t.short
+                        + (secondMouse.enabled ? Hands.realMouseNote : "") + (consent.map(consentMark) ?? ""))
             }
             // re-check right before the click: the page may have changed since the look-up
-            post(.mouseMoved, p); usleep(20_000)
+            if secondMouse.enabled { secondMouse.glide(to: p) } else { post(.mouseMoved, p); usleep(20_000) }
             if t.resolved {
                 let again = check(target(at: p), rules)
                 if let reason = again.refusal { return (false, "\(line): " + tr("NOT done. ", "NICHT ausgeführt. ") + reason) }
                 consent = consent ?? again.consent
             }
             let count = Int(Hands.number(s["count"]) ?? 1)
-            click(p, button: s["button"] as? String ?? "left", count: count)
+            let button = s["button"] as? String ?? "left"
+            if secondMouse.enabled {
+                secondMouse.clickRing(double: count > 1)
+                if let how = clickWithoutMouse(p, button: button, count: count) {
+                    usleep(150_000)
+                    return (true, "\(line): ok, \(t.short) – \(how)" + (consent.map(consentMark) ?? ""))
+                }
+            }
+            click(p, button: button, count: count)
             usleep(120_000)
-            return (true, "\(line): ok, \(t.short)" + (consent.map(consentMark) ?? ""))
+            realMouseBack()
+            return (true, "\(line): ok, \(t.short)" + (secondMouse.enabled ? Hands.realMouseNote : "") + (consent.map(consentMark) ?? ""))
         case "move":
             guard let p = spot() else { return (false, "\(line): \(notInPicture)") }
-            post(.mouseMoved, p); usleep(150_000)
-            return (true, "\(line): ok")
+            secondMouse.glide(to: p)
+            post(.mouseMoved, p); usleep(150_000)      // hovering needs the real pointer
+            return (true, "\(line): ok" + (secondMouse.enabled ? tr(" (hovering needs your real mouse)", " (Darüberfahren geht nur mit deiner echten Maus)") : ""))
         case "scroll":
             let p = spot() ?? scrollSpot()
             let dy = Hands.number(s["dy"]) ?? 0, dx = Hands.number(s["dx"]) ?? 0
@@ -425,6 +450,12 @@ final class Hands {
             }
             let ly = lines(dy), lx = lines(dx)
             guard ly != 0 || lx != 0 else { return (true, "\(line): " + tr("nothing to scroll", "nichts zu scrollen")) }
+            if secondMouse.enabled {
+                secondMouse.glide(to: p)
+                scrollWithoutMouse(p, lines: ly, columns: lx)
+                usleep(150_000)
+                return (true, "\(line): ok")
+            }
             post(.mouseMoved, p); usleep(30_000)
             let e = CGEvent(scrollWheelEvent2Source: ownEventSource, units: .line, wheelCount: 2, wheel1: -ly, wheel2: -lx, wheel3: 0)
             e?.location = p
@@ -434,6 +465,9 @@ final class Hands {
         case "key":
             return key(s["keys"] as? String ?? "", line: line, rules: rules, gen: gen)
         case "type":
+            if secondMouse.enabled, let f = textInput.focus(), let e = f.field.element, let r = frame(of: e) {
+                secondMouse.glide(to: CGPoint(x: r.minX + min(24, r.width / 2), y: r.midY))   // pointer to the field
+            }
             if let f = textInput.focus(), blocklist.matches(url: f.address, title: f.title, app: f.app, extra: Hands.list(rules, "blocked")) {
                 return (false, "\(line): " + tr("NOT typed. This site is blocked for me.", "NICHT getippt. Diese Seite ist für mich gesperrt."))
             }
@@ -491,10 +525,14 @@ final class Hands {
             if let reason = c.refusal { return (false, "\(line): " + tr("NOT pressed (default button). ", "NICHT gedrückt (Standardknopf). ") + reason) }
             consent = consent ?? c.consent
         }
+        let targetApp = TextInput.frontPid()
         for (code, flags, times, _) in steps {
             for _ in 0..<times {
                 if IsSecureEventInputEnabled() { return (false, "\(line): " + tr("A password field opened – cancelled.", "Ein Passwortfeld ging auf – abgebrochen.")) }
                 if gen != textInput.currentGeneration { return (false, "\(line): \(cancelReason)") }
+                if TextInput.frontPid() != targetApp {
+                    return (false, "\(line): " + TextInput.otherAppInFront)
+                }
                 for down in [true, false] {
                     let e = CGEvent(keyboardEventSource: ownEventSource, virtualKey: code, keyDown: down)
                     e?.flags = flags

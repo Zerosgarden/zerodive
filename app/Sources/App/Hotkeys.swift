@@ -110,9 +110,10 @@ final class RightOptionTap {
                     lastEsc = now
                 }
             }
-            // real input from the user (without our tag) while the hands act -> stop at once
-            if hands.active, fromUser,
-               kind == .keyDown || kind == .leftMouseDown || kind == .rightMouseDown || kind == .otherMouseDown {
+            // real input from the user (without our tag) while the hands act -> stop at once. With the second mouse the
+            // user may keep using their own mouse, so only key presses stop it.
+            let userClicked = kind == .leftMouseDown || kind == .rightMouseDown || kind == .otherMouseDown
+            if hands.active, fromUser, kind == .keyDown || (userClicked && !secondMouse.enabled) {
                 hands.interruptedByUser()
             }
         }

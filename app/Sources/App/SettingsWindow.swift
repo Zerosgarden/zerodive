@@ -34,6 +34,7 @@ final class SettingsModel: ObservableObject {
     var rejectedSites: [String] {
         Blocklist.entries(blockedText.split(whereSeparator: { $0 == "\n" || $0 == "," }).map(String.init)).rejected
     }
+    @Published var secondMouse = Settings.secondMouse
     @Published var brightness = Settings.brightness
     @Published var motion = Settings.motion
     @Published var pulse = Settings.pulse
@@ -307,7 +308,21 @@ struct SettingsView: View {
                             .font(.system(size: 11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
                     }
 
-                    NumberedSection("5", tr("Glow", "Leuchtrand")) {
+                    NumberedSection("5", tr("Second mouse", "Zweite Maus")) {
+                        Toggle(isOn: Binding(get: { m.secondMouse }, set: { v in m.secondMouse = v; Settings.secondMouse = v })) {
+                            Text(tr("Act with its own orange pointer – your mouse stays yours",
+                                    "Mit eigenem orangem Zeiger arbeiten – deine Maus bleibt deine"))
+                        }
+                        Text(tr("Buttons, links and text fields are operated through Accessibility, so you can keep using your mouse. "
+                                + "Only dragging, hovering and double clicks on non-buttons borrow your real mouse for a moment and put it back. "
+                                + "Off: every click uses your real mouse.",
+                                "Knöpfe, Links und Textfelder bedient er über die Bedienungshilfen, du kannst deine Maus weiter benutzen. "
+                                + "Nur Ziehen, Darüberfahren und Doppelklicks auf Nicht-Knöpfe leihen sich kurz deine echte Maus und geben sie sofort zurück. "
+                                + "Aus: jeder Klick mit deiner echten Maus."))
+                            .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    NumberedSection("6", tr("Glow", "Leuchtrand")) {
                         SettingsSlider(title: tr("Brightness", "Helligkeit"), value: $m.brightness, range: 0.1...1.5) { Settings.brightness = $0 }
                         SettingsSlider(title: tr("Motion", "Bewegung"), value: $m.motion, range: 0...2) { Settings.motion = $0 }
                         SettingsSlider(title: tr("Pulse", "Pulsen"), value: $m.pulse, range: 0...2) { Settings.pulse = $0 }
