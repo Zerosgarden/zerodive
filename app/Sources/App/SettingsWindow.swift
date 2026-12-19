@@ -309,7 +309,7 @@ struct SettingsView: View {
                     }
 
                     NumberedSection("5", tr("Second mouse", "Zweite Maus")) {
-                        Toggle(isOn: Binding(get: { m.secondMouse }, set: { v in m.secondMouse = v; Settings.secondMouse = v })) {
+                        Toggle(isOn: Binding(get: { m.secondMouse }, set: { v in m.secondMouse = v; Settings.secondMouse = v; secondMouse.settingChanged() })) {
                             Text(tr("Act with its own orange pointer – your mouse stays yours",
                                     "Mit eigenem orangem Zeiger arbeiten – deine Maus bleibt deine"))
                         }

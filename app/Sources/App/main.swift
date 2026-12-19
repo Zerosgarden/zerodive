@@ -78,6 +78,7 @@ if Args.hubPreview {
     menuBar.install()
     registerControlOptionSpace()
     startRightOptionTap()
+    secondMouse.startFollowing()
     if !Args.noBrain { brain.start() }
     if !Settings.onboardingDone && !Args.noOnboarding {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { settingsWindow.show(onboarding: true) }

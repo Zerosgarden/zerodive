@@ -511,7 +511,7 @@ final class Hub: NSObject, NSWindowDelegate {
         case "secondMouse":
             Settings.secondMouse = value
             m.secondMouse = value
-            if !value { secondMouse.hideNow() }
+            secondMouse.settingChanged()
         default:   // voice, hands live in the brain
             if name == "voice" { m.voice = value; voiceSwitched = Date() }
             if name == "hands" { m.handsOn = value; handsSwitched = Date() }

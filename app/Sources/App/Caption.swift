@@ -61,6 +61,29 @@ final class Caption {
     var state = AssistantState.sleeping
     var hovered = false
 
+    // Dark glass that still reads as glass: the blurred background shows through a dark tint (readable over light
+    // pages too), soft light from above, a bright rim on top plus a fine inner rim. The round shape comes from a mask
+    // image – layer.cornerRadius does not clip the material (it left light square corners and a square shadow).
+    static let radius: CGFloat = 22
+    static let mask: NSImage = {
+        let r = radius
+        let image = NSImage(size: NSSize(width: 2 * r + 1, height: 2 * r + 1), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
+        image.resizingMode = .stretch
+        return image
+    }()
+    let tint = CAShapeLayer()
+    let gloss = CAGradientLayer()
+    let glossShape = CAShapeLayer()
+    let rim = CAGradientLayer()
+    let rimShape = CAShapeLayer()
+    let innerRim = CAGradientLayer()
+    let innerRimShape = CAShapeLayer()
+
     /// Place chosen by the user (centre x, bottom, top); nil = default bottom centre.
     var place: (centre: CGFloat, bottom: CGFloat, top: CGFloat)?
 
@@ -82,26 +105,46 @@ final class Caption {
         backdrop.blendingMode = .behindWindow
         backdrop.state = .active
         backdrop.wantsLayer = true
-        backdrop.layer?.cornerRadius = 22
-        backdrop.layer?.cornerCurve = .continuous
-        backdrop.layer?.masksToBounds = true
-        backdrop.layer?.borderWidth = 1
-        backdrop.layer?.borderColor = cgColor(0xFF8A2A, 0.35)
+        backdrop.maskImage = Caption.mask
         window.contentView = backdrop
 
-        dot.bounds = CGRect(x: 0, y: 0, width: 10, height: 10)
-        dot.cornerRadius = 5
-        dot.backgroundColor = cgColor(0xFF7A1A)
-        dot.shadowColor = cgColor(0xFF7A1A)
-        dot.shadowRadius = 6
-        dot.shadowOpacity = 0.9
-        dot.shadowOffset = .zero
+        tint.fillColor = cgColor(0x0C0C0E, 0.78)
+        gloss.colors = [cgColor(0xFFFFFF, 0.24), cgColor(0xFFFFFF, 0.06), cgColor(0xFFFFFF, 0)]
+        gloss.locations = [0, 0.5, 1]
+        gloss.startPoint = CGPoint(x: 0.5, y: 1)
+        gloss.endPoint = CGPoint(x: 0.5, y: 0)
+        gloss.mask = glossShape
+        rim.colors = [cgColor(0xFFFFFF, 0.80), cgColor(0xFFFFFF, 0.14), cgColor(0xFFFFFF, 0.32)]
+        rim.locations = [0, 0.55, 1]
+        rim.startPoint = CGPoint(x: 0.5, y: 1)
+        rim.endPoint = CGPoint(x: 0.5, y: 0)
+        innerRim.colors = [cgColor(0xFFFFFF, 0.22), cgColor(0xFFFFFF, 0)]
+        innerRim.locations = [0, 0.45]
+        innerRim.startPoint = CGPoint(x: 0.5, y: 1)
+        innerRim.endPoint = CGPoint(x: 0.5, y: 0)
+        for (g, shape) in [(rim, rimShape), (innerRim, innerRimShape)] {
+            shape.fillColor = nil
+            shape.strokeColor = cgColor(0xFFFFFF)
+            shape.lineWidth = 1
+            g.mask = shape
+        }
+        for l in [tint, gloss, rim, innerRim] as [CALayer] { backdrop.layer?.addSublayer(l) }
+
+        dot.bounds = CGRect(x: 0, y: 0, width: 8, height: 8)
+        dot.cornerRadius = 4
+        dot.backgroundColor = cgColor(0xFF8A1F)          // one small accent, no glow
         backdrop.layer?.addSublayer(dot)
 
         top.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        top.textColor = NSColor(white: 1, alpha: 0.55)
-        main.font = NSFont.systemFont(ofSize: 15.5, weight: .regular)
-        main.textColor = NSColor(white: 1, alpha: 0.96)
+        top.textColor = NSColor(white: 1, alpha: 0.6)
+        main.font = NSFont.systemFont(ofSize: 15.5, weight: .medium)
+        main.textColor = NSColor(white: 1, alpha: 0.97)
+        let textShadow = NSShadow()                      // stays readable when light glass is behind
+        textShadow.shadowColor = NSColor(white: 0, alpha: 0.45)
+        textShadow.shadowBlurRadius = 3
+        textShadow.shadowOffset = NSSize(width: 0, height: -0.5)
+        top.shadow = textShadow
+        main.shadow = textShadow
         top.lineBreakMode = .byTruncatingTail
         top.maximumNumberOfLines = 3
         top.cell?.truncatesLastVisibleLine = true
@@ -211,10 +254,10 @@ final class Caption {
         for t in [top, main] { t.preferredMaxLayoutWidth = maxText }
         let topRaw = top.isHidden ? .zero : top.fittingSize
         // very long answers: slightly smaller font instead of cutting
-        main.font = NSFont.systemFont(ofSize: 15.5, weight: .regular)
+        main.font = NSFont.systemFont(ofSize: 15.5, weight: .medium)
         var mainRaw = main.fittingSize
         if mainRaw.height > screen.visibleFrame.height * 0.45 {
-            main.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+            main.font = NSFont.systemFont(ofSize: 13, weight: .medium)
             mainRaw = main.fittingSize
         }
         let topSize = NSSize(width: min(topRaw.width, maxText), height: topRaw.height)
@@ -247,8 +290,19 @@ final class Caption {
         }
         main.frame = NSRect(x: left, y: edge - mainSize.height, width: mainSize.width, height: mainSize.height)
         let dotY = top.isHidden ? h / 2 : main.frame.midY
+        let rad = Caption.radius
+        let bounds = backdrop.bounds
+        let shape = CGPath(roundedRect: bounds, cornerWidth: rad, cornerHeight: rad, transform: nil)
         CATransaction.begin(); CATransaction.setDisableActions(true)
         dot.position = CGPoint(x: 20, y: dotY)
+        for l in [tint, gloss, glossShape, rim, rimShape, innerRim, innerRimShape] as [CALayer] { l.frame = bounds }
+        tint.path = shape
+        glossShape.path = shape
+        rimShape.path = CGPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: rad - 0.5, cornerHeight: rad - 0.5,
+                               transform: nil)
+        innerRimShape.path = CGPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), cornerWidth: rad - 2, cornerHeight: rad - 2,
+                                    transform: nil)
         CATransaction.commit()
+        window.invalidateShadow()                        // the shadow follows the round shape
     }
 }

@@ -21,6 +21,7 @@ final class Controller: NSObject {
         let changed = new != state
         state = new
         glows.forEach { $0.set(Settings.glowOn ? new : .sleeping) }
+        secondMouse.assistantAwake(new != .sleeping)
         if changed || newSeq { caption.show(state: new, you: you, assistant: assistant) }
         hub.stateChanged(new)
     }

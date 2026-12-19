@@ -40,6 +40,94 @@ final class SecondMouse {
 
     var enabled: Bool { Settings.secondMouse }
 
+    // Like Freefall's companion: while the assistant is awake (listening, thinking, working, speaking) the pointer
+    // sits just below-right of the user's pointer and follows it softly; when the assistant acts it flies from there
+    // to the target and comes back afterwards. Asleep: hidden. Work happens only on real mouse moves (no frame
+    // timer) -> a still mouse costs nothing. Measured: with moving content (game, video) it adds no WindowServer load.
+    static let offset = CGSize(width: 24, height: 20)
+    private var acting = false                 // the assistant acts: do not follow the user's moves
+    private var monitors: [Any] = []
+    private var awake = false
+    private var following: Bool { enabled && awake && !monitors.isEmpty }
+
+    /// Main thread, once at launch: watch mouse moves (also over the app's own windows, e.g. the hub).
+    func startFollowing() {
+        guard monitors.isEmpty else { return }
+        let kinds: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: kinds, handler: { [weak self] _ in self?.userMoved() }) {
+            monitors.append(g)
+        }
+        if let l = NSEvent.addLocalMonitorForEvents(matching: kinds, handler: { [weak self] e in self?.userMoved(); return e }) {
+            monitors.append(l)
+        }
+        if following { toUser(duration: 0) }
+    }
+
+    /// Main thread: the assistant's state changed.
+    func assistantAwake(_ a: Bool) {
+        guard a != awake else { return }
+        awake = a
+        guard !acting else { return }                 // while acting: decided afterwards (hideLater)
+        if following { toUser(duration: 0) } else { fadeOut() }
+    }
+
+    /// Settings / hub switch.
+    func settingChanged() {
+        DispatchQueue.main.async {
+            self.hideWork?.cancel()
+            self.acting = false
+            if self.following { self.toUser(duration: 0) } else {
+                self.pointer.removeAllAnimations()
+                self.pointer.opacity = 0
+                self.position = nil
+            }
+        }
+    }
+
+    private func userMoved() {
+        guard following, !acting else { return }
+        toUser(duration: 0.16)
+    }
+
+    private func fadeOut() {
+        hideWork?.cancel()
+        guard pointer.opacity > 0 else { position = nil; return }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.35)
+        pointer.opacity = 0
+        CATransaction.commit()
+        position = nil
+    }
+
+    /// Main thread: stick to the user's pointer (with the offset); duration 0 = at once. Every new move starts where
+    /// the pointer is seen right now -> it trails softly like a spring.
+    private func toUser(duration: Double) {
+        guard following, let mouse = CGEvent(source: nil)?.location else { return }
+        let target = CGPoint(x: mouse.x + Self.offset.width, y: mouse.y + Self.offset.height)
+        let before = window.map { _ in screenRect }
+        guard ready(for: mouse) else { return }
+        let to = local(target)
+        let visible = pointer.opacity > 0 && before == screenRect
+        let from = visible ? (pointer.presentation()?.position ?? pointer.position) : to
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pointer.position = to
+        pointer.opacity = 1
+        CATransaction.commit()
+        if visible, duration > 0 {
+            let a = CABasicAnimation(keyPath: "position")
+            a.fromValue = NSValue(point: from)
+            a.toValue = NSValue(point: to)
+            a.duration = duration
+            a.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            pointer.add(a, forKey: "glide")
+        } else if !visible {
+            let f = CABasicAnimation(keyPath: "opacity"); f.fromValue = 0; f.toValue = 1; f.duration = 0.2
+            pointer.add(f, forKey: "in")
+        }
+        position = target
+    }
+
     /// Main thread: overlay window for the display that contains p.
     private func ready(for p: CGPoint) -> Bool {
         if window != nil, screenRect.contains(p) { return true }
@@ -85,6 +173,7 @@ final class SecondMouse {
         pointer.shadowOpacity = 0.9
         pointer.shadowRadius = 7
         pointer.shadowOffset = .zero
+        pointer.shadowPath = path                            // fixed shadow shape: cheap while moving
         pointer.bounds = CGRect(x: 0, y: 0, width: 17, height: 25)
         pointer.anchorPoint = .zero                          // tip = position
         pointer.opacity = 0
@@ -103,10 +192,16 @@ final class SecondMouse {
         guard enabled else { return 0 }
         var duration = 0.0
         let go = {
+            let before = self.window.map { _ in self.screenRect }
             guard self.ready(for: p) else { return }
             self.hideWork?.cancel()
+            self.acting = true
             let target = self.local(p)
-            let start = self.position.map { self.local($0) } ?? CGPoint(x: target.x + 70, y: target.y + 55)
+            var start = self.position.map { self.local($0) } ?? CGPoint(x: target.x + 70, y: target.y + 55)
+            if self.position != nil, before == self.screenRect, self.pointer.opacity > 0,
+               let now = self.pointer.presentation()?.position {
+                start = now
+            }
             let distance = hypot(target.x - start.x, target.y - start.y)
             duration = self.position == nil ? 0.22 : min(0.38, max(0.14, Double(distance) / 2600))
             CATransaction.begin()
@@ -157,11 +252,14 @@ final class SecondMouse {
         }
     }
 
-    /// Fade out after the work (stays a moment so the user sees where it acted).
+    /// After the work: stays a moment (the user sees where it acted), then back to the user's pointer while the
+    /// assistant is awake, otherwise it fades out.
     func hideLater(after s: Double = 1.6) {
         DispatchQueue.main.async {
             self.hideWork?.cancel()
             let w = DispatchWorkItem {
+                self.acting = false
+                if self.following { self.toUser(duration: 0.35); return }
                 CATransaction.begin()
                 CATransaction.setAnimationDuration(0.35)
                 self.pointer.opacity = 0
@@ -176,6 +274,8 @@ final class SecondMouse {
     func hideNow() {
         DispatchQueue.main.async {
             self.hideWork?.cancel()
+            self.acting = false
+            if self.following { self.toUser(duration: 0.25); return }   // stop: back to the user while awake
             self.pointer.removeAllAnimations()
             self.pointer.opacity = 0
             self.position = nil
