@@ -14,6 +14,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/App" "$APP/Contents/MacOS/$APP_NAME"
 cp "$BIN/Ear" "$APP/Contents/MacOS/${APP_NAME}Ear"
+# Remove the debug map: it lists every source/object file with its absolute path on the build machine
+strip -S "$APP/Contents/MacOS/$APP_NAME" "$APP/Contents/MacOS/${APP_NAME}Ear"
 
 # The brain (Python package) – sources only
 mkdir -p "$APP/Contents/Resources/brain"
@@ -56,6 +58,13 @@ if [[ -d "$APP/Contents/Resources/python" ]]; then
       codesign --force --sign - --timestamp=none "$f"
     fi
   done < <(find "$APP/Contents/Resources/python" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -111 \) -print0)
+fi
+# Privacy guard: nothing in the bundle may contain the build folder or the builder's home folder
+leak="$(grep -r -l -a -F -e "$ROOT" -e "$HOME" "$APP" 2>/dev/null | head -5 || true)"
+if [[ -n "$leak" ]]; then
+  echo "✗ the bundle contains a path of this machine (build folder or home folder) – not shipping it:" >&2
+  echo "$leak" >&2
+  exit 1
 fi
 codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/${APP_NAME}Ear"
 codesign --force --sign - --timestamp=none --identifier "$BUNDLE_ID" "$APP"

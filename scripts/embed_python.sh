@@ -31,6 +31,7 @@ rm -rf "$DEST"
 mkdir -p "$DEST"
 tar -xzf "$CACHE/$PY_FILE" -C "$DEST" --strip-components 1
 PY="$DEST/bin/python3"
+export PYTHONDONTWRITEBYTECODE=1     # running pip must not leave .pyc files with this machine's paths in the bundle
 echo "• python: $("$PY" --version)"
 
 # 2) Wheels (download once), then verify against PyPI digests
@@ -47,5 +48,9 @@ fi
 #    ever written into the signed bundle at runtime
 find "$DEST" -type d \( -name "test" -o -name "tests" -o -name "idle_test" \) -prune -exec rm -rf {} + 2>/dev/null || true
 rm -rf "$DEST/lib/python3.13/ensurepip" "$DEST/lib/python3.13/tkinter" "$DEST/lib/python3.13/idlelib"
-"$PY" -m compileall -q -j 0 "$DEST/lib" >/dev/null 2>&1 || true
+# precompile with a neutral path inside the .pyc files (otherwise each one holds the build folder's absolute path)
+find "$DEST" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+"$PY" -m compileall -q -j 0 -s "$DEST" -p "/python" "$DEST/lib" >/dev/null 2>&1 || true
+# console scripts written by pip start with "#!<absolute path to python>": make them relocatable (pip's own trick)
+"$PY" -I "$ROOT/scripts/relocate_scripts.py" "$DEST/bin"
 echo "✓ embedded Python ready: $(du -sh "$DEST" | cut -f1)"
