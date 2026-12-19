@@ -65,7 +65,7 @@ with sync_playwright() as p:
         brain = None
         for _ in range(240):                       # first run builds the Swift targets
             time.sleep(0.5)
-            app_pid = next((int(x) for x in subprocess.run(["pgrep", "-f", str(ROOT / "build" / "Assistent") + "( |$)"],
+            app_pid = next((int(x) for x in subprocess.run(["pgrep", "-f", str(ROOT / "build" / "Zerodive") + "( |$)"],
                                                            capture_output=True, text=True).stdout.split()), None)
             if app_pid:
                 kids = [k for k in children(app_pid) if "brain" in subprocess.run(
@@ -110,15 +110,15 @@ with sync_playwright() as p:
                                                                        capture_output=True, text=True).stdout]
         check("brain started the ear", ear, ear)
     finally:
-        pids = subprocess.run(["pgrep", "-f", str(ROOT / "build" / "Assistent") + "( |$)"], capture_output=True,
+        pids = subprocess.run(["pgrep", "-f", str(ROOT / "build" / "Zerodive") + "( |$)"], capture_output=True,
                               text=True).stdout.split()
         for x in pids:
             os.kill(int(x), signal.SIGTERM)
         time.sleep(3)
-        left = subprocess.run(["pgrep", "-f", "AssistentEar|-B -m brain"], capture_output=True, text=True).stdout
+        left = subprocess.run(["pgrep", "-f", "ZerodiveEar|-B -m brain"], capture_output=True, text=True).stdout
         check("app, brain and ear exited", not left.strip(), left.strip())
         browser.close()
-log = Path.home() / "Library/Logs/Assistent/brain.log"
+log = Path.home() / "Library/Logs/Zerodive/brain.log"
 print("--- brain.log (tail) ---")
 print("\n".join(log.read_text(errors="replace").splitlines()[-25:]) if log.exists() else "(no log)")
 print(f"\n{sum(ok_all)}/{len(ok_all)} passed")

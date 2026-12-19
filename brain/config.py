@@ -7,7 +7,7 @@ import secrets
 import shlex
 from pathlib import Path
 
-APP_NAME = os.environ.get("APP_NAME") or "Assistent"
+APP_NAME = os.environ.get("APP_NAME") or "Zerodive"
 PORT = int(os.environ.get("APP_PORT") or "8790")
 TOKEN = os.environ.get("APP_TOKEN") or secrets.token_urlsafe(24)
 LANG = os.environ.get("APP_LANG") or "en-US"

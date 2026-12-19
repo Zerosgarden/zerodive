@@ -9,10 +9,10 @@ enum Product {
         if let n = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String, Bundle.main.bundleIdentifier != nil {
             return n
         }
-        return ProcessInfo.processInfo.environment["APP_NAME"] ?? "Assistent"
+        return ProcessInfo.processInfo.environment["APP_NAME"] ?? "Zerodive"
     }()
     static let bundleID: String = Bundle.main.bundleIdentifier
-        ?? ProcessInfo.processInfo.environment["APP_BUNDLE_ID"] ?? "io.github.zerosgarden.assistent"
+        ?? ProcessInfo.processInfo.environment["APP_BUNDLE_ID"] ?? "io.github.zerosgarden.zerodive"
     static let isBundled = Bundle.main.bundleIdentifier != nil
 }
 

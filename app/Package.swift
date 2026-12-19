@@ -5,7 +5,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "AssistentApp",
+    name: "ZerodiveApp",
     platforms: [.macOS("26.0")],
     targets: [
         .executableTarget(

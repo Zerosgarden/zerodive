@@ -1,7 +1,7 @@
 """Starts the native app with the fake brain and talks to it. Used by the tests in this folder.
 
 The app runs with its own settings suite (APP_DEFAULTS_SUITE), without Keychain access, without onboarding and
-with the product name "AssistentTest" (logs in ~/Library/Logs/AssistentTest), so real settings are never touched.
+with the product name "ZerodiveTest" (logs in ~/Library/Logs/ZerodiveTest), so real settings are never touched.
 """
 import json
 import os
@@ -14,8 +14,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-SUITE = "io.github.zerosgarden.assistent.test"
-NAME = "AssistentTest"
+SUITE = "io.github.zerosgarden.zerodive.test"
+NAME = "ZerodiveTest"
 
 
 def app_binary():

@@ -2,7 +2,7 @@
 
 The product name comes from `project.env` (`APP_NAME`, `BUNDLE_ID`). Nothing else hard-codes it:
 Swift reads it from `Bundle.main` (or the env var `APP_NAME` in development), Python reads the env var `APP_NAME`
-(default `Assistent`).
+(default `Zerodive`).
 
 ```
 <APP_NAME>.app/

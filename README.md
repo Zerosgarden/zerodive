@@ -1,4 +1,4 @@
-# Assistent
+# Zerodive
 
 **A voice assistant for your Mac that listens, talks back, sees your screen and uses it for you.**
 Tap the right ⌥ key and just talk. Interrupt it whenever you like. Ask it to click, type, scroll or show you where
@@ -53,12 +53,12 @@ just by asking the model nicely:
 - Screenshots are taken only when a request needs the screen and are sent to Anthropic's API together with your
   request. They are not stored.
 - Spoken answers use Microsoft's Edge TTS service (text only) – or choose the macOS voice to stay offline.
-- No telemetry, no accounts, no analytics. Logs stay in `~/Library/Logs/Assistent/` (only readable by you).
+- No telemetry, no accounts, no analytics. Logs stay in `~/Library/Logs/Zerodive/` (only readable by you).
   Conversation transcripts of the AI session are kept in the app's own folder for at most a day.
 
 ## Install
 
-1. Download `Assistent-x.y.z.dmg` from [Releases](../../releases), open it and drag the app to *Applications*.
+1. Download `Zerodive-x.y.z.dmg` from [Releases](../../releases), open it and drag the app to *Applications*.
 2. The app is not notarized yet: the first time, right-click it → **Open** → **Open**.
 3. The setup walks you through: language and voice, your **Anthropic API key**, and four macOS permissions
    (Microphone, Screen Recording, Accessibility, Input Monitoring).
@@ -83,11 +83,11 @@ Bedrock, Google Vertex AI and Microsoft Foundry work too: start the app with `CL
 Requirements: macOS 26+, Apple silicon, Xcode Command Line Tools (Swift 6), Python 3.13.
 
 ```sh
-git clone https://github.com/Zerosgarden/assistent && cd assistent
+git clone https://github.com/Zerosgarden/zerodive && cd zerodive
 python3 -m venv .venv && .venv/bin/pip install -r brain/requirements.txt
 scripts/dev_run.sh                 # builds the Swift parts, runs the app with the brain from the source tree
-EMBED_PYTHON=1 scripts/build_app.sh   # self-contained build/Assistent.app (embedded Python, verified wheels)
-scripts/make_dmg.sh build/Assistent.app
+EMBED_PYTHON=1 scripts/build_app.sh   # self-contained build/Zerodive.app (embedded Python, verified wheels)
+scripts/make_dmg.sh build/Zerodive.app
 ```
 
 Tests: `python -m unittest discover -s tests/brain -t .` (no Mac permissions needed),
